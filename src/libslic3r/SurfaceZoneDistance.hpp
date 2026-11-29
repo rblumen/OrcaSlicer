@@ -51,7 +51,7 @@ struct TreeMesh
 
 struct SurfaceZoneDistanceParams
 {
-    // Longest mesh edge at the zone's boundary, in mm. Must be positive, or the zone is inactive.
+    // Longest mesh edge at the zone's boundary, in mm. Must be positive.
     double fine_edge { 0. };
     // Longest mesh edge where the distance is solved, in mm. Raised to fine_edge if shorter.
     double coarse_edge { 0. };

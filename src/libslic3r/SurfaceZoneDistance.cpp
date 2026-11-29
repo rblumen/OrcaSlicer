@@ -3,6 +3,7 @@
 #include <Eigen/Core>
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -22,11 +23,13 @@
 #include <vector>
 
 #include "AABBTreeIndirect.hpp"
+#include "BoundingBox.hpp"
 #include "KDTreeIndirect.hpp"
 #include "Layer.hpp"
 #include "Model.hpp"
 #include "Point.hpp"
 #include "Print.hpp"
+#include "TriangleMesh.hpp"
 #include "Triangulation.hpp"
 
 namespace Slic3r {
@@ -727,14 +730,6 @@ void cut_at_zero_level(std::vector<Vec3d> &vertices, std::vector<double> &level,
     faces = std::move(out);
 }
 
-Eigen::AlignedBox3d bounding_box_of(const std::vector<stl_vertex> &vertices)
-{
-    Eigen::AlignedBox3d box;
-    for (const stl_vertex &v : vertices)
-        box.extend(v.cast<double>());
-    return box;
-}
-
 } // namespace
 
 void TreeMesh::build_tree() { tree = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(its.vertices, its.indices); }
@@ -816,10 +811,8 @@ double SurfaceZoneDistance::signed_distance(const Vec3d &p) const
 
 SurfaceZoneDistance SurfaceZoneDistance::build(const indexed_triangle_set &part, const indexed_triangle_set &modifier_mesh, const SurfaceZoneDistanceParams &params)
 {
+    assert(params.fine_edge > 0.);
     SurfaceZoneDistance zone;
-    // Without a positive edge length the remesh has no target: leave the zone inactive.
-    if (! (params.fine_edge > 0.))
-        return zone;
     const double fine_edge   = params.fine_edge;
     const double coarse_edge = std::max(fine_edge, params.coarse_edge);
     const double tolerance   = std::max(0., params.surface_tolerance);
@@ -835,8 +828,9 @@ SurfaceZoneDistance SurfaceZoneDistance::build(const indexed_triangle_set &part,
     modifier.build_tree();
     if (modifier.tree.empty() || part.indices.empty())
         return zone;
-    const Eigen::AlignedBox3d modifier_box = bounding_box_of(modifier.its.vertices);
-    if (! modifier_box.intersects(bounding_box_of(part.vertices)))
+    const BoundingBoxf3       part_box = bounding_box(part), modifier_bounds = bounding_box(modifier.its);
+    const Eigen::AlignedBox3d modifier_box(modifier_bounds.min, modifier_bounds.max);
+    if (! modifier_box.intersects(Eigen::AlignedBox3d(part_box.min, part_box.max)))
         return zone;
     zone.m_lookup_tolerance = tolerance;
     zone.m_reach            = modifier_box;

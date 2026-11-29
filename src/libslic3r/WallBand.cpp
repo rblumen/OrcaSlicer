@@ -131,7 +131,7 @@ std::shared_ptr<const WallThicknessField> build_wall_thickness_field(const Print
     // A contour lies off its part's surface by the largest of: elephant foot compensation and XY compensation,
     // which move it in or out, and half a layer, the slice plane's distance from the layer's top or bottom on
     // a slope. at_contour() looks it up another contour_offset_fraction * w outside on top of that.
-    params.surface_tolerance = params.contour_offset_fraction * params.bead_width +
+    params.surface_tolerance = WallThicknessField::contour_offset_fraction * params.bead_width +
         std::max({ config.elefant_foot_compensation.value, std::abs(config.xy_contour_compensation.value),
                    std::abs(config.xy_hole_compensation.value), 0.5 * object_max_layer_height(object) });
     return WallThicknessField::build(part_meshes, zone_list, params);
