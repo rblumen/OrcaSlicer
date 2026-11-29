@@ -2633,9 +2633,8 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
         for (const PrintObject *print_object : m_objects) {
             const ModelObject *model_object = print_object->model_object();
             auto has_ramp_modifier = [model_object](const char *opt_key) {
-                return std::any_of(model_object->volumes.begin(), model_object->volumes.end(), [opt_key](const ModelVolume *volume) {
-                    const ConfigOption *transition = volume->is_modifier() ? volume->config.option(opt_key) : nullptr;
-                    return transition != nullptr && transition->getInt() == int(CountTransition::Ramp); });
+                return std::any_of(model_object->volumes.begin(), model_object->volumes.end(),
+                                   [opt_key](const ModelVolume *volume) { return is_ramp_modifier(*volume, opt_key); });
             };
             if (has_ramp_modifier("wall_loops_transition"))
                 // TRN: %1% is the name of an object.
@@ -2676,9 +2675,8 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
     for (const PrintObject *print_object : m_objects) {
         const ModelObject *model_object = print_object->model_object();
         if (print_object->config().wall_generator.value == PerimeterGeneratorType::Arachne || classic_ramp_objects.count(model_object) > 0 ||
-            std::none_of(model_object->volumes.begin(), model_object->volumes.end(), [](const ModelVolume *volume) {
-                const ConfigOption *transition = volume->is_modifier() ? volume->config.option("wall_loops_transition") : nullptr;
-                return transition != nullptr && transition->getInt() == int(CountTransition::Ramp); }))
+            std::none_of(model_object->volumes.begin(), model_object->volumes.end(),
+                         [](const ModelVolume *volume) { return is_ramp_modifier(*volume, "wall_loops_transition"); }))
             continue;
         classic_ramp_objects.insert(model_object);
         // TRN: %1% is the name of an object. "Wall generator" is the name of a setting, "Arachne" and "Classic" are its values.

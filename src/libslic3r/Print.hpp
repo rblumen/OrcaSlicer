@@ -182,6 +182,10 @@ inline bool wall_ramp_active(const PrintConfig &print_config, const PrintObjectC
     return object_config.wall_generator.value == PerimeterGeneratorType::Arachne && ! print_config.spiral_mode.value;
 }
 
+// Orca: whether the volume is a modifier that sets the count transition opt_key to Ramp itself. A transition inherited
+// from the process, the object, a layer range or an enclosing modifier does not count.
+bool is_ramp_modifier(const ModelVolume &volume, const char *opt_key);
+
 // Orca: whether the Ramp shell count transitions are active. Spiral vase mode prints no top shells and a fixed bottom,
 // so a modifier set to Ramp is keyed to the shell counts of its parent only when this holds. Both wall generators work.
 inline bool shell_ramp_active(const PrintConfig &print_config)

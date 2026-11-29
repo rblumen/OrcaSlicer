@@ -533,6 +533,13 @@ static void anchor_bridges_in_neighbours(const LayerPtrs &layers, ThrowOnCancel 
     throw_on_cancel();
 }
 
+// Orca: Whether any layer has slices of the region. A modifier overlapping only the bounding box of a part gets a region
+// without any.
+static bool region_has_slices(const LayerPtrs &layers, int region_id)
+{
+    return std::any_of(layers.begin(), layers.end(), [region_id](const Layer *layer) { return ! layer->get_region(region_id)->slices.empty(); });
+}
+
 // 1) Merges typed region slices into stInternal type.
 // 2) Increases an "extra perimeters" counter at region slices where needed.
 // 3) Generates perimeters, gap fills and fill regions (fill regions of type stInternal).
@@ -561,8 +568,7 @@ void PrintObject::make_perimeters()
             if (same_gradient && Layer::is_perimeter_compatible(*m_print, modifier, parent))
                 continue;
             // A modifier overlapping only the bounding box of the region has nothing to merge.
-            const int region_id = modifier.print_object_region_id();
-            if (std::none_of(m_layers.begin(), m_layers.end(), [region_id](const Layer *layer) { return ! layer->get_region(region_id)->slices.empty(); }))
+            if (! region_has_slices(m_layers, modifier.print_object_region_id()))
                 continue;
             this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL,
                 ! modifier.has_wall_ramp() ?

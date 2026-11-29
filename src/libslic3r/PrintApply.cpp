@@ -822,6 +822,12 @@ void print_region_ref_inc(PrintRegion &r) { ++ r.m_ref_cnt; }
 void print_region_ref_reset(PrintRegion &r) { r.m_ref_cnt = 0; }
 int  print_region_ref_cnt(const PrintRegion &r) { return r.m_ref_cnt; }
 
+bool is_ramp_modifier(const ModelVolume &volume, const char *opt_key)
+{
+    const ConfigOption *transition = volume.is_modifier() ? volume.config.option(opt_key) : nullptr;
+    return transition != nullptr && transition->getInt() == int(CountTransition::Ramp);
+}
+
 // Orca: PrintRegion::ramp_key() of the region of the modifier `volume` over `parent`. Each part of the key is set only
 // for a transition the modifier sets to Ramp itself: the transitions are not inherited from the process, the object, a
 // layer range or an enclosing modifier. Only Arachne walls follow the wall ramp and spiral vase mode builds none, so when
@@ -838,7 +844,7 @@ static RampKey ramp_key(const ModelVolume &volume, const PrintRegion &parent, bo
     };
     const PrintRegionConfig &parent_config = parent.config();
     RampKey key;
-    if (wall_ramp_enabled && is_ramp("wall_loops_transition")) {
+    if (wall_ramp_enabled && is_ramp_modifier(volume, "wall_loops_transition")) {
         key.wall_base = parent_config.wall_loops.value;
         key.wall_root = parent.wall_group_loops();
     }
