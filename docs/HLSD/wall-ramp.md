@@ -124,7 +124,7 @@ options off slices exactly as before.
 
 On each layer, the band of an island is the region within the local wall
 thickness t of its contour, measured inward along the contour normals
-(`WallBandShape`). Its inner edge is the wall/infill boundary. The contour is
+(`build_wall_band()`). Its inner edge is the wall/infill boundary. The contour is
 sampled every w/4; each sample is mapped to the part's surface at the layer's
 height, offset slightly outward along its normal so that on a thin wall the
 right face is found. Where t is below the thinnest wall the region allows, t is
