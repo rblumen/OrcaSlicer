@@ -688,18 +688,7 @@ Points resample_polygon(const Points &contour, double dist, std::vector<Resample
     if (contour.size() <= 2)
         return out;
 
-    // Each edge ending at a vertex yields ceil(l / dist) points, or the vertex alone if it has zero length.
-    size_t n_out   = 0;
-    Vec2d  pt_prev = contour.back().cast<double>();
-    for (const Point &pt : contour) {
-        n_out  += std::max<size_t>(1, size_t(ceil((pt.cast<double>() - pt_prev).norm() / dist)));
-        pt_prev = pt.cast<double>();
-    }
-    out.reserve(n_out);
-    if (resampled_point_parameters)
-        resampled_point_parameters->reserve(n_out);
-
-    pt_prev = contour.back().cast<double>();
+    Vec2d pt_prev = contour.back().cast<double>();
     for (const Point &pt : contour) {
         size_t       idx_this = &pt - contour.data();
         const Vec2d  pt_this  = pt.cast<double>();
