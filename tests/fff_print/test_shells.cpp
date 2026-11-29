@@ -16,6 +16,7 @@
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/ShellDepthField.hpp"
 #include "libslic3r/Surface.hpp"
+#include "libslic3r/SurfaceZoneDistance.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/TriangleSelector.hpp"
 #include "libslic3r/Point.hpp"
@@ -242,8 +243,8 @@ TEST_CASE("A modifier on the Ramp shell transitions is keyed to the shell counts
     // The walls are not on the Ramp.
     CHECK(key.wall_base == -1);
     CHECK_FALSE(modifier->has_wall_ramp());
-    CHECK(modifier->has_top_shell_ramp(0.2));
-    CHECK(modifier->has_bottom_shell_ramp(0.2));
+    CHECK(modifier->has_shell_ramp(ShellSide::Top, 0.2));
+    CHECK(modifier->has_shell_ramp(ShellSide::Bottom, 0.2));
     CHECK(modifier->config().bottom_shell_layers.value == 5);
 
     const ShellCounts counts = modifier->shell_default_counts(0.2);
@@ -272,8 +273,8 @@ TEST_CASE("Each shell transition keys only its own shell", "[Shells][ShellRamp]"
 
     const PrintRegion *modifier = region_with_top_shell_layers(print, 5);
     REQUIRE(modifier != nullptr);
-    CHECK(modifier->has_top_shell_ramp(0.2) == top_ramp);
-    CHECK(modifier->has_bottom_shell_ramp(0.2) == bottom_ramp);
+    CHECK(modifier->has_shell_ramp(ShellSide::Top, 0.2) == top_ramp);
+    CHECK(modifier->has_shell_ramp(ShellSide::Bottom, 0.2) == bottom_ramp);
     const ShellCounts counts = modifier->shell_default_counts(0.2);
     CHECK(counts.top_layers == (top_ramp ? 3 : 5));
     CHECK(counts.bottom_layers == (bottom_ramp ? 3 : 5));
@@ -584,8 +585,8 @@ TEST_CASE("A modifier on the Ramp shell transition as deep as the shell it modif
         if (const RampKey &key = object.printing_region(i).ramp_key(); key.top_base_layers >= 0 || key.bottom_base_layers >= 0)
             modifier = &object.printing_region(i);
     REQUIRE(modifier != nullptr);
-    CHECK_FALSE(modifier->has_top_shell_ramp(0.2));
-    CHECK_FALSE(modifier->has_bottom_shell_ramp(0.2));
+    CHECK_FALSE(modifier->has_shell_ramp(ShellSide::Top, 0.2));
+    CHECK_FALSE(modifier->has_shell_ramp(ShellSide::Bottom, 0.2));
     // The region keeps its own counts, not those of the part.
     const ShellCounts counts = modifier->shell_default_counts(0.2);
     CHECK(counts.top_layers == (std::string(variant.direction) == "top" ? 2 : 3));

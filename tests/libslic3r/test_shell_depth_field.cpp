@@ -18,6 +18,7 @@
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/ShellDepthField.hpp"
+#include "libslic3r/SurfaceZoneDistance.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/libslic3r.h"
 
@@ -62,18 +63,17 @@ ShellRampZone zone(indexed_triangle_set mesh, const ShellRampProfile &top, const
 }
 
 // Every parameter the assertions depend on, set.
-ShellDepthFieldParams test_params()
+SurfaceZoneDistanceParams test_params()
 {
-    ShellDepthFieldParams params;
+    SurfaceZoneDistanceParams params;
     params.fine_edge         = 0.25;
     params.coarse_edge       = 0.5;
     params.edge_growth       = 0.1;
     params.surface_tolerance = 0.5;
-    params.outside_margin    = 1.;
     return params;
 }
 
-std::shared_ptr<const ShellDepthField> build_on_slab(const std::vector<ShellRampZone> &zones) { return ShellDepthField::build({ slab() }, zones, test_params()); }
+std::shared_ptr<const ShellDepthField> build_on_slab(const std::vector<ShellRampZone> &zones) { return ShellDepthField::build({ slab() }, zones, test_params(), 1.); }
 
 // The Z distances of the k-th layer from a surface, k = 0..count-1, with every layer h thick.
 std::vector<double> uniform_offsets(size_t count, double h = H)
@@ -195,28 +195,29 @@ TEST_CASE("A thinning zone has no shell inside and ramps up to the base's outsid
     CHECK_FALSE(top_layers(*field, 5.).has_value());
 }
 
-// A thickening zone over x = 15..25 with a 4 mm ramp, n(d) = 7 - d, and a thinning one over x = 27..35 with a 3 mm ramp.
-// At x = 25.5 the ramps overlap; at x = 28.5 the thickening ramp reaches into the thinning zone. Each zone is compared
-// with its own base, and the thicker shell wins.
-TEST_CASE("Where a thickening and a thinning zone overlap the thicker shell wins", "[ShellDepthField]")
+// Two zones whose ramps overlap, each compared with its own base: where a thickening and a thinning zone overlap the
+// thicker shell wins, and where only thinning zones do, a layer stays in the shell only if all of them put it there.
+TEST_CASE("Where zones overlap the thicker shell wins, and of thinning zones the thinnest", "[ShellDepthField]")
 {
-    const auto field = build_on_slab({ zone(modifier(15., 25., 2., 6.), profile(3, 7, 5.)), zone(modifier(27., 35., 2., 6.), profile(3, 0, 5.)) });
-    REQUIRE(field != nullptr);
-    CHECK(top_layers(*field, 25.5) == std::optional<size_t>(7));
-    CHECK(top_layers(*field, 28.5) == std::optional<size_t>(4));
-    // Past the thickening ramp, the thinning zone decides.
-    CHECK(top_layers(*field, 31.) == std::optional<size_t>(0));
-}
+    struct Check { double x; size_t layers; };
+    struct Variant { const char *name; double x0, x1; int layers; double y0, y1; std::vector<Check> checks; };
+    const Variant variant = GENERATE(
+        // A thickening zone over x = 15..25 with a 4 mm ramp, n(d) = 7 - d, and a thinning one over x = 27..35 with a 3 mm
+        // ramp. At x = 25.5 the ramps overlap; at x = 28.5 the thickening ramp reaches into the thinning zone. Past the
+        // thickening ramp, the thinning zone decides.
+        Variant{ "a thickening and a thinning zone", 15., 25., 7, 27., 35., { { 25.5, 7 }, { 28.5, 4 }, { 31., 0 } } },
+        // Two zones taking the shell away, over x = 10..20 and x = 23..30, with ramps of 3 mm, n(d) = d: n = 0.5 and 2.5,
+        // then 2.5 and 0.5.
+        Variant{ "two thinning zones", 10., 20., 0, 23., 30., { { 20.5, 1 }, { 22.5, 1 } } });
+    CAPTURE(variant.name);
 
-// Two zones taking the shell away, over x = 10..20 and x = 23..30, with ramps of 3 mm, n(d) = d, which overlap between
-// them. A layer stays in the shell only if both zones put it there.
-TEST_CASE("Where thinning zones overlap the shell is the thinnest", "[ShellDepthField]")
-{
-    const auto field = build_on_slab({ zone(modifier(10., 20., 2., 6.), profile(3, 0, 5.)), zone(modifier(23., 30., 2., 6.), profile(3, 0, 5.)) });
+    const auto field = build_on_slab({ zone(modifier(variant.x0, variant.x1, 2., 6.), profile(3, variant.layers, 5.)),
+                                       zone(modifier(variant.y0, variant.y1, 2., 6.), profile(3, 0, 5.)) });
     REQUIRE(field != nullptr);
-    // n = 0.5 and 2.5, then 2.5 and 0.5.
-    CHECK(top_layers(*field, 20.5) == std::optional<size_t>(1));
-    CHECK(top_layers(*field, 22.5) == std::optional<size_t>(1));
+    for (const Check &check : variant.checks) {
+        CAPTURE(check.x);
+        CHECK(top_layers(*field, check.x) == std::optional<size_t>(check.layers));
+    }
 }
 
 // A modifier through the whole slab puts both faces in the zone. Only one side is on the Ramp; the other has a taper

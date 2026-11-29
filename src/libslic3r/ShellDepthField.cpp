@@ -101,68 +101,38 @@ size_t solid_prefix(const ShellRule &rule, const std::vector<double> &offsets)
     return k;
 }
 
-struct ZoneField
-{
-    ShellRampProfile    top;
-    ShellRampProfile    bottom;
-    SurfaceZoneDistance distance;
-
-    bool                    active() const { return distance.active(); }
-    const ShellRampProfile &profile(ShellSide side) const { return side == ShellSide::Top ? top : bottom; }
-};
-
 } // namespace
 
-struct ShellDepthField::Impl
-{
-    std::vector<ZoneField> zones;
-};
-
-ShellDepthField::ShellDepthField(std::unique_ptr<const Impl> impl) : m_impl(std::move(impl)) {}
-ShellDepthField::~ShellDepthField() = default;
-
 std::shared_ptr<const ShellDepthField> ShellDepthField::build(const std::vector<indexed_triangle_set> &parts, const std::vector<ShellRampZone> &zones,
-                                                              const ShellDepthFieldParams &params)
+                                                              const SurfaceZoneDistanceParams &distance, double outside_margin)
 {
-    if (zones.empty() || ! (params.fine_edge > 0.))
-        return nullptr;
-
-    auto impl = std::make_unique<Impl>();
-    impl->zones.resize(zones.size());
+    std::shared_ptr<ShellDepthField> field(new ShellDepthField());
+    field->m_zones.resize(zones.size());
     tbb::parallel_for(tbb::blocked_range<size_t>(0, zones.size()), [&](const tbb::blocked_range<size_t> &range) {
         for (size_t i = range.begin(); i < range.end(); ++ i) {
             const ShellRampZone &in   = zones[i];
-            ZoneField           &zone = impl->zones[i];
+            ZoneField           &zone = field->m_zones[i];
             zone.top    = in.top;
             zone.bottom = in.bottom;
-            if (in.part >= parts.size() || ! (in.top.active() || in.bottom.active()))
+            if (! (in.top.active() || in.bottom.active()))
                 continue;
-            SurfaceZoneDistanceParams distance_params;
-            distance_params.fine_edge         = params.fine_edge;
-            distance_params.coarse_edge       = params.coarse_edge;
-            distance_params.edge_growth       = std::clamp(params.edge_growth, 0., 1.);
-            distance_params.surface_tolerance = params.surface_tolerance;
+            SurfaceZoneDistanceParams distance_params = distance;
             // Inside the zone the rule is (n1, T1) wherever it is.
-            distance_params.inside_limit      = 0.;
-            distance_params.outside_limit     = std::max(in.top.active() ? in.top.ramp_length() : 0., in.bottom.active() ? in.bottom.ramp_length() : 0.) +
-                std::max(0., params.outside_margin);
+            distance_params.inside_limit  = 0.;
+            distance_params.outside_limit = std::max(in.top.active() ? in.top.ramp_length() : 0., in.bottom.active() ? in.bottom.ramp_length() : 0.) +
+                outside_margin;
             zone.distance = SurfaceZoneDistance::build(parts[in.part], in.mesh, distance_params);
         }
     });
-    if (std::none_of(impl->zones.begin(), impl->zones.end(), [](const ZoneField &zone) { return zone.active(); }))
+    if (std::none_of(field->m_zones.begin(), field->m_zones.end(), [](const ZoneField &zone) { return zone.active(); }))
         return nullptr;
-    return std::shared_ptr<const ShellDepthField>(new ShellDepthField(std::move(impl)));
+    return field;
 }
-
-size_t                  ShellDepthField::zone_count() const { return m_impl->zones.size(); }
-bool                    ShellDepthField::zone_active(size_t zone) const { return m_impl->zones[zone].active(); }
-const ShellRampProfile &ShellDepthField::profile(size_t zone, ShellSide side) const { return m_impl->zones[zone].profile(side); }
-double                  ShellDepthField::signed_distance(size_t zone, const Vec3d &p) const { return m_impl->zones[zone].distance.signed_distance(p); }
 
 std::optional<size_t> ShellDepthField::solid_layers(ShellSide side, const Vec3d &p, const std::vector<double> &offsets) const
 {
     SideCombination<size_t> combination;
-    for (const ZoneField &zone : m_impl->zones) {
+    for (const ZoneField &zone : m_zones) {
         const ShellRampProfile &profile = zone.profile(side);
         if (zone.active() && profile.active()) {
             const double distance = zone.distance.signed_distance(p);
@@ -177,13 +147,13 @@ bool ShellDepthField::may_affect(const BoundingBoxf3 &box) const
     if (! box.defined)
         return false;
     const Eigen::AlignedBox3d query(box.min, box.max);
-    return std::any_of(m_impl->zones.begin(), m_impl->zones.end(), [&query](const ZoneField &zone) { return zone.active() && zone.distance.reach().intersects(query); });
+    return std::any_of(m_zones.begin(), m_zones.end(), [&query](const ZoneField &zone) { return zone.active() && zone.distance.reach().intersects(query); });
 }
 
 BoundingBoxf3 ShellDepthField::reach() const
 {
     BoundingBoxf3 out;
-    for (const ZoneField &zone : m_impl->zones)
+    for (const ZoneField &zone : m_zones)
         if (zone.active()) {
             out.merge(zone.distance.reach().min());
             out.merge(zone.distance.reach().max());
@@ -194,7 +164,7 @@ BoundingBoxf3 ShellDepthField::reach() const
 ShellRule ShellDepthField::deepest(ShellSide side) const
 {
     ShellRule out;
-    for (const ZoneField &zone : m_impl->zones) {
+    for (const ZoneField &zone : m_zones) {
         const ShellRampProfile &profile = zone.profile(side);
         if (zone.active() && profile.active())
             for (const ShellRule &rule : { profile.at(0.), profile.at(profile.ramp_length()) }) {
@@ -203,14 +173,6 @@ ShellRule ShellDepthField::deepest(ShellSide side) const
             }
     }
     return out;
-}
-
-size_t ShellDepthField::triangle_count() const
-{
-    size_t count = 0;
-    for (const ZoneField &zone : m_impl->zones)
-        count += zone.distance.triangle_count();
-    return count;
 }
 
 const Polygons &ShellLevels::at(size_t k) const
@@ -242,20 +204,22 @@ struct ShellRaster
     // The signed distance of every zone at every grid sample, sample by sample and the samples row by row.
     std::vector<float> distances;
 
-    ShellRaster(const Slic3r::ShellDepthField &field, const Slic3r::BoundingBox &bbox, double z) : size(bbox.size()), offs(bbox.min)
+    // `zone_distances` has one entry per zone, nullptr for an inactive one.
+    ShellRaster(const std::vector<const Slic3r::SurfaceZoneDistance*> &zone_distances, const Slic3r::BoundingBox &bbox, double z) :
+        size(bbox.size()), offs(bbox.min)
     {
         // Every grid sample a raster value can be interpolated from, and one more on each axis.
         grid_rows = size_t(rows() / gsize + 2);
         grid_cols = size_t(cols() / gsize + 2);
-        zones     = field.zone_count();
+        zones     = zone_distances.size();
         distances.assign(grid_rows * grid_cols * zones, std::numeric_limits<float>::infinity());
         for (size_t r = 0; r < grid_rows; ++ r)
             for (size_t c = 0; c < grid_cols; ++ c) {
                 const Slic3r::Point pt = to_Point(Coord(long(r) * gsize, long(c) * gsize));
                 const Slic3r::Vec3d p(Slic3r::unscaled(pt.x()), Slic3r::unscaled(pt.y()), z);
                 for (size_t zone = 0; zone < zones; ++ zone)
-                    if (field.zone_active(zone))
-                        distances[(r * grid_cols + c) * zones + zone] = float(field.signed_distance(zone, p));
+                    if (zone_distances[zone] != nullptr)
+                        distances[(r * grid_cols + c) * zones + zone] = float(zone_distances[zone]->signed_distance(p));
             }
     }
 
@@ -331,12 +295,9 @@ float shell_margin(const ShellRule &rule, size_t k, double dz, double layer_heig
                           std::min(margin(rule.floor_in_layers, rule.floor_in_thickness), margin(rule.floor_base_layers, rule.floor_base_thickness))));
 }
 
-ShellLevels threshold(const ShellDepthField &field, const marchsq::ShellRaster &raster, ShellSide side, const std::vector<double> &offsets)
+// `profiles` has one entry per zone of the raster, nullptr for one that is inactive or does not ramp the side.
+ShellLevels threshold(const marchsq::ShellRaster &raster, const std::vector<const ShellRampProfile*> &profiles, const std::vector<double> &offsets)
 {
-    std::vector<const ShellRampProfile*> profiles(raster.zones, nullptr);
-    for (size_t zone = 0; zone < raster.zones; ++ zone)
-        if (field.zone_active(zone) && field.profile(zone, side).active())
-            profiles[zone] = &field.profile(zone, side);
     ShellLevels out;
     if (std::none_of(profiles.begin(), profiles.end(), [](const ShellRampProfile *profile) { return profile != nullptr; }))
         return out;
@@ -391,10 +352,17 @@ LayerShellLevels make_layer_shell_levels(const ShellDepthField &field, const Bou
     const coord_t cell = scaled(marchsq::ShellRaster::gsizef);
     bbox.offset(cell);
     bbox.merge(align_to_grid(bbox.min, Point(cell, cell)));
-    const marchsq::ShellRaster raster(field, bbox, z);
+    std::vector<const SurfaceZoneDistance*> distances;
+    std::vector<const ShellRampProfile*>    top, bottom;
+    for (const ShellDepthField::ZoneField &zone : field.m_zones) {
+        distances.emplace_back(zone.active() ? &zone.distance : nullptr);
+        top.emplace_back(zone.active() && zone.top.active() ? &zone.top : nullptr);
+        bottom.emplace_back(zone.active() && zone.bottom.active() ? &zone.bottom : nullptr);
+    }
+    const marchsq::ShellRaster raster(distances, bbox, z);
 
-    out.top    = threshold(field, raster, ShellSide::Top, top_offsets);
-    out.bottom = threshold(field, raster, ShellSide::Bottom, bottom_offsets);
+    out.top    = threshold(raster, top, top_offsets);
+    out.bottom = threshold(raster, bottom, bottom_offsets);
     return out;
 }
 
@@ -435,9 +403,6 @@ std::vector<LayerShellLevels> make_shell_levels(const ShellDepthField &field, co
 
 std::shared_ptr<const ShellDepthField> build_shell_depth_field(const PrintObject &object, std::vector<ModifierOnPart> *inconsistent)
 {
-    const PrintObjectRegions *regions = object.shared_regions();
-    if (regions == nullptr)
-        return nullptr;
     const double layer_height = object.config().layer_height.value;
 
     // One zone per modifier and part. A modifier nested in another one has a region over the part and one over the
@@ -456,29 +421,22 @@ std::shared_ptr<const ShellDepthField> build_shell_depth_field(const PrintObject
     };
     std::map<ModifierOnPart, Candidate> candidates;
     const PrintRegion                  *first_part_region = nullptr;
-    for (const PrintObjectRegions::LayerRangeRegions &layer_range : regions->layer_ranges) {
+    for (const std::vector<RampModifier> &range : ramp_modifiers(object)) {
         std::map<ModifierOnPart, ShellRampZone> in_range;
-        for (const PrintObjectRegions::VolumeRegion &volume_region : layer_range.volume_regions) {
-            if (volume_region.parent < 0 || volume_region.region == nullptr || volume_region.region == layer_range.volume_regions[volume_region.parent].region)
+        for (const RampModifier &ramp : range) {
+            if (ramp.region == ramp.parent)
                 continue;
-            const PrintRegion &modifier = *volume_region.region;
-            const RampKey     &key      = modifier.ramp_key();
+            const RampKey &key = ramp.region->ramp_key();
             if (key.top_base_layers < 0 && key.bottom_base_layers < 0)
                 continue;
-            int root = volume_region.parent;
-            while (layer_range.volume_regions[root].parent >= 0)
-                root = layer_range.volume_regions[root].parent;
             if (first_part_region == nullptr)
-                first_part_region = layer_range.volume_regions[root].region;
-            const PrintRegionConfig &config = modifier.config();
-            ShellRampZone            zone;
+                first_part_region = ramp.part_region;
+            ShellRampZone zone;
             if (key.top_base_layers >= 0)
-                zone.top = { key.top_base_layers, key.top_base_thickness, config.top_shell_layers.value, config.top_shell_thickness.value,
-                             config.top_shell_ramp_taper_ratio.value, layer_height };
+                zone.top = ramp.region->shell_ramp_profile(ShellSide::Top, layer_height);
             if (key.bottom_base_layers >= 0)
-                zone.bottom = { key.bottom_base_layers, key.bottom_base_thickness, config.bottom_shell_layers.value, config.bottom_shell_thickness.value,
-                                config.bottom_shell_ramp_taper_ratio.value, layer_height };
-            in_range[{ volume_region.model_volume, layer_range.volume_regions[root].model_volume }] = std::move(zone);
+                zone.bottom = ramp.region->shell_ramp_profile(ShellSide::Bottom, layer_height);
+            in_range[{ ramp.volume, ramp.part }] = std::move(zone);
         }
         for (auto &[volumes, zone] : in_range) {
             Candidate &candidate = candidates[volumes];
@@ -489,13 +447,6 @@ std::shared_ptr<const ShellDepthField> build_shell_depth_field(const PrintObject
         }
     }
 
-    // The meshes in the frame the layers were sliced in, see PrintObjectSlice.cpp.
-    const Transform3d trafo = object.trafo_sliced();
-    auto sliced_mesh = [&trafo](const ModelVolume &volume) {
-        indexed_triangle_set its = volume.mesh().its;
-        its_transform(its, trafo * volume.get_matrix(), true);
-        return its;
-    };
     std::vector<const ModelVolume*>   parts;
     std::vector<indexed_triangle_set> part_meshes;
     std::vector<ShellRampZone>        zones;
@@ -511,18 +462,15 @@ std::shared_ptr<const ShellDepthField> build_shell_depth_field(const PrintObject
         candidate.zone.part = size_t(it_part - parts.begin());
         if (it_part == parts.end()) {
             parts.emplace_back(volumes.second);
-            part_meshes.emplace_back(sliced_mesh(*volumes.second));
+            part_meshes.emplace_back(sliced_volume_mesh(object, *volumes.second));
         }
-        candidate.zone.mesh = sliced_mesh(*volumes.first);
+        candidate.zone.mesh = sliced_volume_mesh(object, *volumes.first);
         zones.emplace_back(std::move(candidate.zone));
     }
     if (zones.empty())
         return nullptr;
 
     const PrintObjectConfig &config = object.config();
-    double max_layer_height = 0.;
-    for (const Layer *layer : object.layers())
-        max_layer_height = std::max(max_layer_height, layer->height);
     // The widest wall band of the object: the ensure vertical shell thickness lookups lie within it, that far off the
     // side faces.
     double wall_band = 0.;
@@ -531,13 +479,14 @@ std::shared_ptr<const ShellDepthField> build_shell_depth_field(const PrintObject
         wall_band = std::max(wall_band, region.config().wall_loops.value * double(region.flow(object, frPerimeter, layer_height).spacing()) +
                                             double(region.flow(object, frExternalPerimeter, layer_height).width()));
     }
-    ShellDepthFieldParams params;
+    SurfaceZoneDistanceParams params;
     // A solid infill line is the precision a shell's boundary needs.
     const double spacing     = first_part_region->flow(object, frSolidInfill, config.layer_height.value).spacing();
     params.fine_edge         = 0.5 * spacing;
     params.coarse_edge       = spacing;
-    params.surface_tolerance = max_layer_height + wall_band;
-    return ShellDepthField::build(part_meshes, zones, params);
+    params.edge_growth       = 0.1;
+    params.surface_tolerance = object_max_layer_height(object) + wall_band;
+    return ShellDepthField::build(part_meshes, zones, params, 1.);
 }
 
 } // namespace Slic3r

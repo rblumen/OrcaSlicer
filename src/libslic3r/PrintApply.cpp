@@ -836,23 +836,17 @@ bool is_ramp_modifier(const ModelVolume &volume, const char *opt_key)
 // A painted modifier is never a zone source: it shares its host's mesh, so its zone would be the whole part.
 static RampKey ramp_key(const ModelVolume &volume, const PrintRegion &parent, bool wall_ramp_enabled, bool shell_ramp_enabled)
 {
-    if (! volume.is_modifier())
-        return {};
-    auto is_ramp = [&volume](const char *opt_key) {
-        const ConfigOption *transition = volume.config.option(opt_key);
-        return transition != nullptr && transition->getInt() == int(CountTransition::Ramp);
-    };
     const PrintRegionConfig &parent_config = parent.config();
     RampKey key;
     if (wall_ramp_enabled && is_ramp_modifier(volume, "wall_loops_transition")) {
         key.wall_base = parent_config.wall_loops.value;
         key.wall_root = parent.wall_group_loops();
     }
-    if (shell_ramp_enabled && is_ramp("top_shell_layers_transition")) {
+    if (shell_ramp_enabled && is_ramp_modifier(volume, "top_shell_layers_transition")) {
         key.top_base_layers    = parent_config.top_shell_layers.value;
         key.top_base_thickness = parent_config.top_shell_thickness.value;
     }
-    if (shell_ramp_enabled && is_ramp("bottom_shell_layers_transition")) {
+    if (shell_ramp_enabled && is_ramp_modifier(volume, "bottom_shell_layers_transition")) {
         key.bottom_base_layers    = parent_config.bottom_shell_layers.value;
         key.bottom_base_thickness = parent_config.bottom_shell_thickness.value;
     }

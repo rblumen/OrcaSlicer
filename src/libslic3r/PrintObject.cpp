@@ -26,6 +26,7 @@
 #include "Support/SupportSpotsGenerator.hpp"
 #include "Support/TreeSupport.hpp"
 #include "Surface.hpp"
+#include "SurfaceZoneDistance.hpp"
 #include "ShellDepthField.hpp"
 #include "Slicing.hpp"
 #include "Tesselate.hpp"
@@ -726,25 +727,22 @@ void PrintObject::prepare_infill()
     // or a shell as deep as the one it modifies at the nominal layer height, builds its own shell. Warn about that,
     // unless its shell is the one it modifies, which nothing changes.
     const double layer_height = m_config.layer_height.value;
-    auto shell_differs = [](int layers, double thickness, int base_layers, double base_thickness) {
-        return layers != base_layers || (layers > 0 && std::abs(thickness - base_thickness) > EPSILON);
-    };
     for (const PrintObjectRegions::LayerRangeRegions &layer_range : m_shared_regions->layer_ranges)
         for (const PrintObjectRegions::VolumeRegion &volume_region : layer_range.volume_regions) {
             if (volume_region.parent < 0 || volume_region.region == layer_range.volume_regions[volume_region.parent].region)
                 continue;
-            const PrintRegion       &modifier = *volume_region.region;
-            const PrintRegionConfig &config   = modifier.config();
-            const RampKey           &key      = modifier.ramp_key();
-            const bool top_falls_back    = key.top_base_layers >= 0 && ! modifier.has_top_shell_ramp(layer_height) &&
-                shell_differs(config.top_shell_layers.value, config.top_shell_thickness.value, key.top_base_layers, key.top_base_thickness);
-            const bool bottom_falls_back = key.bottom_base_layers >= 0 && ! modifier.has_bottom_shell_ramp(layer_height) &&
-                shell_differs(config.bottom_shell_layers.value, config.bottom_shell_thickness.value, key.bottom_base_layers, key.bottom_base_thickness);
+            const PrintRegion &modifier   = *volume_region.region;
+            auto               falls_back = [&modifier, layer_height](ShellSide side) {
+                const ShellRampProfile profile = modifier.shell_ramp_profile(side, layer_height);
+                return profile.base_layers >= 0 && ! profile.active() &&
+                    (profile.layers != profile.base_layers || (profile.layers > 0 && std::abs(profile.thickness - profile.base_thickness) > EPSILON));
+            };
+            const bool top_falls_back    = falls_back(ShellSide::Top);
+            const bool bottom_falls_back = falls_back(ShellSide::Bottom);
             if (! top_falls_back && ! bottom_falls_back)
                 continue;
             // A modifier overlapping only the bounding box of the region has nothing to ramp.
-            const int region_id = modifier.print_object_region_id();
-            if (std::none_of(m_layers.begin(), m_layers.end(), [region_id](const Layer *layer) { return ! layer->get_region(region_id)->slices.empty(); }))
+            if (! region_has_slices(m_layers, modifier.print_object_region_id()))
                 continue;
             if (top_falls_back)
                 this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL,
