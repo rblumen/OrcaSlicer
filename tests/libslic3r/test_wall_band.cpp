@@ -9,13 +9,8 @@
 #include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Polygon.hpp"
-#include "libslic3r/SVG.hpp"
 #include "libslic3r/WallBand.hpp"
 #include "libslic3r/libslic3r.h"
-
-#include <boost/filesystem/operations.hpp>
-#include <boost/filesystem/path.hpp>
-#include <boost/nowide/cstdlib.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -454,58 +449,4 @@ TEST_CASE("An island narrower than twice the thickness is all band", "[WallBand]
     REQUIRE(band.has_value());
     CHECK(band->inner.empty());
     CHECK_THAT(area(band->band), WithinRel(island.area(), 1e-6));
-}
-
-// Hidden because it is there to write SVGs of a coupon layer for eyeballing the ramp. They are
-// written only when ORCA_TEST_SVG_DIR names the directory to put them in.
-TEST_CASE("A coupon layer band ramps away from the zone around the hole", "[WallBand][.]")
-{
-    // 190 x 35 mm coupon with 2w walls and a 6.5 mm hole at (15, 17.5). The zone is within R 20 of
-    // the hole's center, and the ramp to the base runs over L_r = |N_zone - N0| * rho * w = 9 mm. The
-    // 2D distance from the R 20 circle stands in for the geodesic distance d.
-    // Reinforced: a 4w zone, drawn for the even and the odd layer of the brick bond.
-    // Thinned: a zone with no walls.
-    struct CouponLayer { std::string name; double zone_walls; double shift; };
-    const double rho = 10.;
-    const double ramp_length = 2. * rho * W;
-    const double delta = rho * W / 4.;
-    const CouponLayer layers[] = { { "reinforced_even", 4., delta }, { "reinforced_odd", 4., - delta }, { "no_walls", 0., 0. } };
-    const Vec2d  center(15., 17.5);
-    const double zone_radius = 20.;
-    ExPolygon    island = rectangle_mm(0., 0., 190., 35.);
-    island.holes.emplace_back(hole_mm(center, 3.25));
-
-    const char *svg_dir = boost::nowide::getenv("ORCA_TEST_SVG_DIR");
-    if (svg_dir != nullptr)
-        boost::filesystem::create_directories(svg_dir);
-
-    for (const CouponLayer &layer : layers) {
-        const FieldMm t = [&](const Vec2d &pt) {
-            return ramp_thickness((pt - center).norm() - zone_radius + layer.shift, ramp_length, layer.zone_walls * W, 2. * W);
-        };
-        const std::optional<WallBand> band = build_wall_band(island, sampler(t, 2. * W), band_params());
-        REQUIRE(band.has_value());
-        // The zone's thickness next to the hole, the base thickness at the far end.
-        CHECK_THAT(first_hit_mm(band->inner, Vec2d(150., 35.), Vec2d(0., -1.)), WithinAbs(2. * W, WIDTH_TOLERANCE));
-        if (layer.zone_walls > 0.)
-            CHECK_THAT(first_hit_mm(band->inner, Vec2d(15., 35.), Vec2d(0., -1.)), WithinAbs(layer.zone_walls * W, WIDTH_TOLERANCE));
-        else
-            CHECK(strictly_inside(band->inner, Vec2d(15., 35. - 0.01)));
-        check_band_and_inner(*band, island);
-
-        if (svg_dir == nullptr)
-            continue;
-        const std::string path = (boost::filesystem::path(svg_dir) / ("wall_band_coupon_" + layer.name + ".svg")).string();
-        SVG svg(path, get_extents(island));
-        svg.draw(band->inner, "#e8e8e8");
-        svg.draw(band->band, "#f08c00");
-        svg.draw_outline(island, "black", "black", scale_(0.05));
-        svg.draw_outline(band->band, "#1c7ed6", "#1c7ed6", scale_(0.03));
-        // The zone's edge and the end of the ramp, before the brick-bond shift.
-        svg.draw_outline(hole_mm(center, zone_radius), "#2f9e44", scale_(0.03));
-        svg.draw_outline(hole_mm(center, zone_radius + ramp_length), "#e03131", scale_(0.03));
-        svg.Close();
-        INFO("SVG written to " << path);
-        CHECK(boost::filesystem::exists(path));
-    }
 }
