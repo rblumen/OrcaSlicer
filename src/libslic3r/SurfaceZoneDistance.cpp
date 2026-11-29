@@ -23,7 +23,10 @@
 
 #include "AABBTreeIndirect.hpp"
 #include "KDTreeIndirect.hpp"
+#include "Layer.hpp"
+#include "Model.hpp"
 #include "Point.hpp"
+#include "Print.hpp"
 #include "Triangulation.hpp"
 
 namespace Slic3r {
@@ -1043,6 +1046,40 @@ SurfaceZoneDistance SurfaceZoneDistance::build(const indexed_triangle_set &part,
     zone.m_surface.build_tree();
     zone.m_active = true;
     return zone;
+}
+
+std::vector<std::vector<RampModifier>> ramp_modifiers(const PrintObject &object)
+{
+    std::vector<std::vector<RampModifier>> out;
+    if (const PrintObjectRegions *regions = object.shared_regions(); regions != nullptr)
+        for (const PrintObjectRegions::LayerRangeRegions &layer_range : regions->layer_ranges) {
+            std::vector<RampModifier> &range = out.emplace_back();
+            for (const PrintObjectRegions::VolumeRegion &volume_region : layer_range.volume_regions) {
+                if (volume_region.parent < 0 || volume_region.region == nullptr)
+                    continue;
+                int root = volume_region.parent;
+                while (layer_range.volume_regions[root].parent >= 0)
+                    root = layer_range.volume_regions[root].parent;
+                range.push_back({ volume_region.model_volume, volume_region.region, layer_range.volume_regions[volume_region.parent].region,
+                                  layer_range.volume_regions[root].model_volume, layer_range.volume_regions[root].region });
+            }
+        }
+    return out;
+}
+
+indexed_triangle_set sliced_volume_mesh(const PrintObject &object, const ModelVolume &volume)
+{
+    indexed_triangle_set its = volume.mesh().its;
+    its_transform(its, object.trafo_sliced() * volume.get_matrix(), true);
+    return its;
+}
+
+double object_max_layer_height(const PrintObject &object)
+{
+    double out = 0.;
+    for (const Layer *layer : object.layers())
+        out = std::max(out, layer->height);
+    return out;
 }
 
 } // namespace Slic3r

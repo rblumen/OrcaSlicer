@@ -14,10 +14,12 @@
 // The part and modifier meshes have to be closed and consistently oriented: whether a point is in
 // the zone is decided by winding numbers. A zone narrower than about the fine edge may be missed.
 //
-// The distance knows nothing about what it is used for: the callers choose the edge sizes, tolerance
-// and limits to suit it, and turn the distance into a wall thickness or a shell depth.
+// SurfaceZoneDistance knows nothing about what it is used for: the callers choose the edge sizes,
+// tolerance and limits to suit it, and turn the distance into a wall thickness or a shell depth. The
+// helpers at the end of the header are what the builders of those fields share of a print object.
 
 #include <cstddef>
+#include <utility>
 #include <vector>
 
 #include <Eigen/Geometry>
@@ -102,5 +104,37 @@ private:
     // A point further than this from the zone's part is not on it, and out of the zone's reach.
     double m_lookup_tolerance { 0. };
 };
+
+// What the builders of the wall thickness and shell depth fields of a print object share: the modifiers a zone may come
+// from, and the meshes in the frame of the layers.
+
+class ModelVolume;
+class PrintObject;
+class PrintRegion;
+
+// A modifier, and the part it modifies.
+using ModifierOnPart = std::pair<const ModelVolume*, const ModelVolume*>;
+
+// The region of a modifier in one height range of an object.
+struct RampModifier
+{
+    const ModelVolume *volume;
+    const PrintRegion *region;
+    // The region of the volume it modifies, a part or another modifier.
+    const PrintRegion *parent;
+    // The part at the root of the volumes it modifies, and the part's region.
+    const ModelVolume *part;
+    const PrintRegion *part_region;
+};
+
+// The modifier regions of each height range of the object, in the order of the volume regions. A modifier nested in
+// another one has a region over the part and one over the outer modifier's region, the latter coming later.
+std::vector<std::vector<RampModifier>> ramp_modifiers(const PrintObject &object);
+
+// The volume's mesh in the frame the layers were sliced in, see PrintObjectSlice.cpp.
+indexed_triangle_set sliced_volume_mesh(const PrintObject &object, const ModelVolume &volume);
+
+// The height of the object's tallest layer.
+double object_max_layer_height(const PrintObject &object);
 
 } // namespace Slic3r
