@@ -24,15 +24,12 @@
 #include "libslic3r/libslic3r.h"
 
 #include <admesh/stl.h>
-#include <boost/algorithm/string/predicate.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -74,56 +71,6 @@ DynamicPrintConfig shell_modifier_config(std::initializer_list<ConfigBase::SetDe
     config.set_deserialize_strict({ { "top_shell_layers", 5 }, { "bottom_shell_layers", 5 } });
     config.set_deserialize_strict(items);
     return config;
-}
-
-// A box modifier over x = x0..x1 and z = z0..z1, spanning y = -5..25 so it sticks out of the parts in Y.
-struct ModifierBox
-{
-    double             x0, x1;
-    double             z0, z1;
-    DynamicPrintConfig config;
-};
-
-// A modifier over the whole height of the parts.
-ModifierBox modifier_box(double x0, double x1, const DynamicPrintConfig &config) { return { x0, x1, -1., 3., config }; }
-
-void add_modifiers(ModelObject &object, const std::vector<ModifierBox> &modifiers)
-{
-    for (const ModifierBox &box : modifiers) {
-        TriangleMesh mesh = make_cube(box.x1 - box.x0, 30., box.z1 - box.z0);
-        mesh.translate(float(box.x0), -5.f, float(box.z0));
-        object.add_volume(std::move(mesh), ModelVolumeType::PARAMETER_MODIFIER, false)->config.apply(box.config);
-    }
-}
-
-// Touching 20x20x2 parts side by side from x = 0, the i-th at x = 20i..20i+20 with the config part_configs[i], and the
-// modifiers in the order given. `edit` may change the object before it is applied. Only applied, not processed.
-void apply_parts_with_modifiers(Print &print, Model &model, const DynamicPrintConfig &config, const std::vector<DynamicPrintConfig> &part_configs,
-                                const std::vector<ModifierBox> &modifiers, const std::function<void(ModelObject&)> &edit = {})
-{
-    Test::init_print({ make_cube(20., 20., 2.) }, print, model, config, nullptr, false);
-    ModelObject *object = model.objects.front();
-    for (size_t i = 0; i < part_configs.size(); ++ i) {
-        ModelVolume *part = object->volumes.front();
-        if (i > 0) {
-            TriangleMesh mesh = make_cube(20., 20., 2.);
-            mesh.translate(float(20. * double(i)), 0.f, 0.f);
-            part = object->add_volume(std::move(mesh), ModelVolumeType::MODEL_PART, false);
-        }
-        part->config.apply(part_configs[i]);
-    }
-    add_modifiers(*object, modifiers);
-    if (edit)
-        edit(*object);
-    print.apply(model, config);
-}
-
-Print &slice_parts_with_modifiers(Print &print, Model &model, const DynamicPrintConfig &config, const std::vector<DynamicPrintConfig> &part_configs,
-                                  const std::vector<ModifierBox> &modifiers, const std::function<void(ModelObject&)> &edit = {})
-{
-    apply_parts_with_modifiers(print, model, config, part_configs, modifiers, edit);
-    print.process();
-    return print;
 }
 
 // One object of the given parts, in the frame they are given in, with the modifiers in the order given, sliced.
@@ -260,29 +207,6 @@ DynamicPrintConfig part_config(std::initializer_list<ConfigBase::SetDeserializeI
     return config;
 }
 
-// The regions whose top (bottom) shell is keyed to a base count, that base count in increasing order.
-std::vector<int> top_shell_bases(const Print &print)
-{
-    const PrintObject &object = *print.objects().front();
-    std::vector<int> out;
-    for (size_t i = 0; i < object.num_printing_regions(); ++ i)
-        if (const int base = object.printing_region(i).ramp_key().top_base_layers; base >= 0)
-            out.emplace_back(base);
-    std::sort(out.begin(), out.end());
-    return out;
-}
-
-std::vector<int> bottom_shell_bases(const Print &print)
-{
-    const PrintObject &object = *print.objects().front();
-    std::vector<int> out;
-    for (size_t i = 0; i < object.num_printing_regions(); ++ i)
-        if (const int base = object.printing_region(i).ramp_key().bottom_base_layers; base >= 0)
-            out.emplace_back(base);
-    std::sort(out.begin(), out.end());
-    return out;
-}
-
 // The region of the object whose config sets the given top shell count.
 const PrintRegion *region_with_top_shell_layers(const Print &print, int top_shell_layers)
 {
@@ -293,35 +217,7 @@ const PrintRegion *region_with_top_shell_layers(const Print &print, int top_shel
     return nullptr;
 }
 
-std::string prepare_infill_warnings(const Print &print)
-{
-    std::string text;
-    for (const auto &warning : print.objects().front()->step_state_with_warnings(posPrepareInfill).warnings)
-        text += warning.message;
-    return text;
-}
-
-// The G-code's lines that are not comments, and the comments that mark the extrusion role. The other comments carry
-// the header's time stamp and version, and the config block, which lists the process's Ramp settings.
-std::vector<std::string> gcode_commands(const std::string &gcode)
-{
-    std::vector<std::string> out;
-    std::istringstream       in(gcode);
-    std::string              line;
-    while (std::getline(in, line))
-        if (! line.empty() && (line.front() != ';' || boost::starts_with(line, ";TYPE:") || boost::starts_with(line, "; FEATURE:")))
-            out.push_back(line);
-    return out;
-}
-
-// The first command two G-codes differ at, empty if they are the same.
-std::string first_difference(const std::vector<std::string> &a, const std::vector<std::string> &b)
-{
-    for (size_t i = 0; i < std::min(a.size(), b.size()); ++ i)
-        if (a[i] != b[i])
-            return "command " + std::to_string(i) + ": " + a[i] + " | " + b[i];
-    return a.size() == b.size() ? std::string() : "lengths " + std::to_string(a.size()) + " | " + std::to_string(b.size());
-}
+std::string prepare_infill_warnings(const Print &print) { return step_warnings(print, posPrepareInfill); }
 
 } // namespace
 
@@ -371,8 +267,8 @@ TEST_CASE("Each shell transition keys only its own shell", "[Shells][ShellRamp]"
                                                          { "bottom_shell_layers_transition", variant.bottom } })) });
     const bool top_ramp    = std::string(variant.top) == "ramp";
     const bool bottom_ramp = std::string(variant.bottom) == "ramp";
-    CHECK(top_shell_bases(print) == (top_ramp ? std::vector<int>{ 3 } : std::vector<int>{}));
-    CHECK(bottom_shell_bases(print) == (bottom_ramp ? std::vector<int>{ 3 } : std::vector<int>{}));
+    CHECK(ramp_bases(print, &RampKey::top_base_layers) == (top_ramp ? std::vector<int>{ 3 } : std::vector<int>{}));
+    CHECK(ramp_bases(print, &RampKey::bottom_base_layers) == (bottom_ramp ? std::vector<int>{ 3 } : std::vector<int>{}));
 
     const PrintRegion *modifier = region_with_top_shell_layers(print, 5);
     REQUIRE(modifier != nullptr);
@@ -397,8 +293,8 @@ TEST_CASE("A modifier on the Ramp shell transition over parts with different she
     apply_parts_with_modifiers(print, model, shell_config(),
         { part_config({ { "top_shell_layers", 3 }, { "bottom_shell_layers", 3 } }), part_config({ { "top_shell_layers", 4 }, { "bottom_shell_layers", 2 } }) },
         { modifier_box(15., 25., shell_modifier_config({ { "top_shell_layers_transition", "ramp" }, { "bottom_shell_layers_transition", "ramp" } })) });
-    CHECK(top_shell_bases(print) == std::vector<int>{ 3, 4 });
-    CHECK(bottom_shell_bases(print) == std::vector<int>{ 2, 3 });
+    CHECK(ramp_bases(print, &RampKey::top_base_layers) == std::vector<int>{ 3, 4 });
+    CHECK(ramp_bases(print, &RampKey::bottom_base_layers) == std::vector<int>{ 2, 3 });
 }
 
 // A height range changing the part's top shell count keys the modifier's region per range.
@@ -414,7 +310,7 @@ TEST_CASE("A height range with its own shell count keys a modifier on the Ramp s
                                    range.set_deserialize_strict({ { "top_shell_layers", 4 }, { "layer_height", 0.2 } });
                                    object.layer_config_ranges[{ 1., 2. }].assign_config(std::move(range));
                                });
-    CHECK(top_shell_bases(print) == std::vector<int>{ 3, 4 });
+    CHECK(ramp_bases(print, &RampKey::top_base_layers) == std::vector<int>{ 3, 4 });
 }
 
 // Fuzzy skin painting copies the modifier's region, key included.
@@ -433,7 +329,7 @@ TEST_CASE("A fuzzy skin painted copy of a modifier region on the Ramp shell tran
                                    part.fuzzy_skin_facets.set(selector);
                                });
     // The modifier's region and its fuzzy skin copy.
-    CHECK(top_shell_bases(print) == std::vector<int>{ 3, 3 });
+    CHECK(ramp_bases(print, &RampKey::top_base_layers) == std::vector<int>{ 3, 3 });
 }
 
 // The transitions only act set on a modifier: set in the process or on the part they key nothing.
@@ -453,8 +349,8 @@ TEST_CASE("The Ramp shell transitions set in the process or on a part key no reg
                                        object.volumes.front()->config.apply(part_config(
                                            { { "top_shell_layers_transition", "ramp" }, { "bottom_shell_layers_transition", "ramp" } }));
                                });
-    CHECK(top_shell_bases(print).empty());
-    CHECK(bottom_shell_bases(print).empty());
+    CHECK(ramp_bases(print, &RampKey::top_base_layers).empty());
+    CHECK(ramp_bases(print, &RampKey::bottom_base_layers).empty());
 }
 
 // The Shell Ramp is applied when the shells are projected, so switching the transition or changing the taper ratio
@@ -467,7 +363,7 @@ TEST_CASE("Switching a modifier's shell transition or taper ratio re-keys it wit
     const std::string change = GENERATE("hard to ramp", "ramp to hard", "taper ratio");
     CAPTURE(variant.transition_key, change);
     const bool top = std::string(variant.transition_key) == "top_shell_layers_transition";
-    auto bases = [top](const Print &print) { return top ? top_shell_bases(print) : bottom_shell_bases(print); };
+    auto bases = [top](const Print &print) { return top ? ramp_bases(print, &RampKey::top_base_layers) : ramp_bases(print, &RampKey::bottom_base_layers); };
 
     const char *before = change == "hard to ramp" ? "hard" : "ramp";
     const char *after  = change == "ramp to hard" ? "hard" : "ramp";
@@ -531,15 +427,15 @@ TEST_CASE("Toggling spiral vase mode re-keys the region of a modifier on the Ram
     Model model;
     apply_parts_with_modifiers(print, model, config, one_part,
                                { modifier_box(15., 25., shell_modifier_config({ { "top_shell_layers_transition", "ramp" } })) });
-    CHECK(top_shell_bases(print) == std::vector<int>{ 3 });
+    CHECK(ramp_bases(print, &RampKey::top_base_layers) == std::vector<int>{ 3 });
 
     config.set_deserialize_strict({ { "spiral_mode", 1 } });
     print.apply(model, config);
-    CHECK(top_shell_bases(print).empty());
+    CHECK(ramp_bases(print, &RampKey::top_base_layers).empty());
 
     config.set_deserialize_strict({ { "spiral_mode", 0 } });
     print.apply(model, config);
-    CHECK(top_shell_bases(print) == std::vector<int>{ 3 });
+    CHECK(ramp_bases(print, &RampKey::top_base_layers) == std::vector<int>{ 3 });
 }
 
 // A taper ratio of 0 keeps the hard step, which a warning says, unless the modifier does not change the shell.
@@ -717,7 +613,7 @@ TEST_CASE("A modifier on the Ramp shell transition over different shells in two 
                                    object.volumes.front()->name = "Base";
                                    object.volumes.back()->name  = "Reinforcement";
                                });
-    REQUIRE(top_shell_bases(print) == std::vector<int>{ 3, 4 });
+    REQUIRE(ramp_bases(print, &RampKey::top_base_layers) == std::vector<int>{ 3, 4 });
     const std::string warnings = prepare_infill_warnings(print);
     CAPTURE(warnings);
     CHECK_THAT(warnings, Catch::Matchers::ContainsSubstring("same shell settings in every height range"));
