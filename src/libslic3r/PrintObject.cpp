@@ -26,6 +26,7 @@
 #include "Support/SupportSpotsGenerator.hpp"
 #include "Support/TreeSupport.hpp"
 #include "Surface.hpp"
+#include "SurfaceZoneDistance.hpp"
 #include "ShellDepthField.hpp"
 #include "Slicing.hpp"
 #include "Tesselate.hpp"
@@ -533,6 +534,13 @@ static void anchor_bridges_in_neighbours(const LayerPtrs &layers, ThrowOnCancel 
     throw_on_cancel();
 }
 
+// Orca: Whether any layer has slices of the region. A modifier overlapping only the bounding box of a part gets a region
+// without any.
+static bool region_has_slices(const LayerPtrs &layers, int region_id)
+{
+    return std::any_of(layers.begin(), layers.end(), [region_id](const Layer *layer) { return ! layer->get_region(region_id)->slices.empty(); });
+}
+
 // 1) Merges typed region slices into stInternal type.
 // 2) Increases an "extra perimeters" counter at region slices where needed.
 // 3) Generates perimeters, gap fills and fill regions (fill regions of type stInternal).
@@ -561,8 +569,7 @@ void PrintObject::make_perimeters()
             if (same_gradient && Layer::is_perimeter_compatible(*m_print, modifier, parent))
                 continue;
             // A modifier overlapping only the bounding box of the region has nothing to merge.
-            const int region_id = modifier.print_object_region_id();
-            if (std::none_of(m_layers.begin(), m_layers.end(), [region_id](const Layer *layer) { return ! layer->get_region(region_id)->slices.empty(); }))
+            if (! region_has_slices(m_layers, modifier.print_object_region_id()))
                 continue;
             this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL,
                 ! modifier.has_wall_ramp() ?
@@ -720,25 +727,22 @@ void PrintObject::prepare_infill()
     // or a shell as deep as the one it modifies at the nominal layer height, builds its own shell. Warn about that,
     // unless its shell is the one it modifies, which nothing changes.
     const double layer_height = m_config.layer_height.value;
-    auto shell_differs = [](int layers, double thickness, int base_layers, double base_thickness) {
-        return layers != base_layers || (layers > 0 && std::abs(thickness - base_thickness) > EPSILON);
-    };
     for (const PrintObjectRegions::LayerRangeRegions &layer_range : m_shared_regions->layer_ranges)
         for (const PrintObjectRegions::VolumeRegion &volume_region : layer_range.volume_regions) {
             if (volume_region.parent < 0 || volume_region.region == layer_range.volume_regions[volume_region.parent].region)
                 continue;
-            const PrintRegion       &modifier = *volume_region.region;
-            const PrintRegionConfig &config   = modifier.config();
-            const RampKey           &key      = modifier.ramp_key();
-            const bool top_falls_back    = key.top_base_layers >= 0 && ! modifier.has_top_shell_ramp(layer_height) &&
-                shell_differs(config.top_shell_layers.value, config.top_shell_thickness.value, key.top_base_layers, key.top_base_thickness);
-            const bool bottom_falls_back = key.bottom_base_layers >= 0 && ! modifier.has_bottom_shell_ramp(layer_height) &&
-                shell_differs(config.bottom_shell_layers.value, config.bottom_shell_thickness.value, key.bottom_base_layers, key.bottom_base_thickness);
+            const PrintRegion &modifier   = *volume_region.region;
+            auto               falls_back = [&modifier, layer_height](ShellSide side) {
+                const ShellRampProfile profile = modifier.shell_ramp_profile(side, layer_height);
+                return profile.base_layers >= 0 && ! profile.active() &&
+                    (profile.layers != profile.base_layers || (profile.layers > 0 && std::abs(profile.thickness - profile.base_thickness) > EPSILON));
+            };
+            const bool top_falls_back    = falls_back(ShellSide::Top);
+            const bool bottom_falls_back = falls_back(ShellSide::Bottom);
             if (! top_falls_back && ! bottom_falls_back)
                 continue;
             // A modifier overlapping only the bounding box of the region has nothing to ramp.
-            const int region_id = modifier.print_object_region_id();
-            if (std::none_of(m_layers.begin(), m_layers.end(), [region_id](const Layer *layer) { return ! layer->get_region(region_id)->slices.empty(); }))
+            if (! region_has_slices(m_layers, modifier.print_object_region_id()))
                 continue;
             if (top_falls_back)
                 this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL,
@@ -2860,100 +2864,100 @@ void PrintObject::discover_vertical_shells(const std::vector<LayerShellLevels> &
     const auto accumulate_shell = [this, &cache_top_botom_regions, &shell_levels, max_top_levels, max_bottom_levels](
                                       size_t idx_layer, const ShellCounts &counts, const LayerRegion *layerm, Polygons &shell, Polygons &holes) {
         const Layer *layer = m_layers[idx_layer];
-        polygons_append(holes, cache_top_botom_regions[idx_layer].holes);
-        auto combine_holes = [&holes](const Polygons &holes2) {
-            if (holes.empty() || holes2.empty())
-                holes.clear();
-            else
-                holes = intersection(holes, holes2);
-        };
-        auto combine_shells = [&shell](const Polygons &shells2) {
-            if (shell.empty())
-                shell = std::move(shells2);
-            else if (! shells2.empty()) {
-                polygons_append(shell, shells2);
-                // Running the union_ using the Clipper library piece by piece is cheaper
-                // than running the union_ all at once.
-                shell = union_(shell);
-            }
-        };
-        // Orca: Layer i's surfaces of one side projected to this layer, k layers away, see above. Sets levels_projected
-        // if the levels projected them.
-        auto project = [&](size_t i, size_t k, bool stock_in, ShellSide side, const Polygons &surfaces, bool &levels_projected) {
-            const Polygons    &layer_holes = cache_top_botom_regions[i].holes;
-            const ShellLevels *levels      = shell_levels_at(shell_levels, i, side);
-            if (levels == nullptr) {
-                if (stock_in) {
-                    combine_holes(layer_holes);
-                    combine_shells(surfaces);
-                }
-                return;
-            }
-            if (stock_in) {
-                combine_holes(union_(layer_holes, levels->reach));
-                combine_shells(diff(surfaces, levels->reach));
-            }
-            if (const Polygons &level = levels->at(k); ! level.empty()) {
-                levels_projected = true;
-                combine_shells(intersection(surfaces, level));
-                combine_shells(diff(level, layer_holes));
-            }
-        };
-        // Orca: The anchor below is not added where the levels projected the surfaces instead.
-        auto anchor_outside_levels = [&shell_levels](Polygons anchor_area, size_t i, ShellSide side, bool levels_projected) {
-            if (const ShellLevels *levels = shell_levels_at(shell_levels, i, side); levels_projected && levels != nullptr)
-                return diff(anchor_area, levels->reach);
-            return anchor_area;
-        };
-        if (int n_top_layers = counts.top_layers; n_top_layers > 0 || max_top_levels > 1) {
-            // Gather top regions projected to this layer.
-            coordf_t print_z = layer->print_z;
-            int i = int(idx_layer) + 1;
-            int itop = int(idx_layer) + n_top_layers;
-            bool at_least_one_top_projected = false;
-            bool levels_projected           = false;
-            for (; i < int(cache_top_botom_regions.size()); ++ i) {
-                const size_t k        = size_t(i) - idx_layer;
-                const bool   stock_in = n_top_layers > 0 && (i < itop || m_layers[i]->print_z - print_z < counts.top_thickness - EPSILON);
-                if (! stock_in && k >= max_top_levels)
-                    break;
-                project(size_t(i), k, stock_in, ShellSide::Top, cache_top_botom_regions[i].top_surfaces, levels_projected);
-                at_least_one_top_projected |= stock_in;
-            }
-            if (n_top_layers > 0 && !at_least_one_top_projected && idx_layer + 1 < cache_top_botom_regions.size()) {
-                // Lets consider this a special case - with only 1 top solid and minimal shell thickness settings, the
-                // boundaries of solid layers are not anchored over/under perimeters, so lets fix it by adding at least one
-                // perimeter width of area
-                Polygons anchor_area = intersection(expand(cache_top_botom_regions[idx_layer].top_surfaces,
-                                                           layerm->flow(frExternalPerimeter).scaled_spacing()),
-                                                    to_polygons(m_layers[idx_layer + 1]->lslices));
-                combine_shells(anchor_outside_levels(std::move(anchor_area), idx_layer + 1, ShellSide::Top, levels_projected));
-            }
-        }
-        if (int n_bottom_layers = counts.bottom_layers; n_bottom_layers > 0 || max_bottom_levels > 1) {
-            // Gather bottom regions projected to this layer.
-            coordf_t bottom_z = layer->bottom_z();
-            int i = int(idx_layer) - 1;
-            int ibottom = int(idx_layer) - n_bottom_layers;
-            bool at_least_one_bottom_projected = false;
-            bool levels_projected              = false;
-            for (; i >= 0; -- i) {
-                const size_t k        = idx_layer - size_t(i);
-                const bool   stock_in = n_bottom_layers > 0 &&
-                    (i > ibottom || bottom_z - m_layers[i]->bottom_z() < counts.bottom_thickness - EPSILON);
-                if (! stock_in && k >= max_bottom_levels)
-                    break;
-                project(size_t(i), k, stock_in, ShellSide::Bottom, cache_top_botom_regions[i].bottom_surfaces, levels_projected);
-                at_least_one_bottom_projected |= stock_in;
-            }
+    			        polygons_append(holes, cache_top_botom_regions[idx_layer].holes);
+                        auto combine_holes = [&holes](const Polygons &holes2) {
+                            if (holes.empty() || holes2.empty())
+                                holes.clear();
+                            else
+                                holes = intersection(holes, holes2);
+                        };
+                        auto combine_shells = [&shell](const Polygons &shells2) {
+                            if (shell.empty())
+                                shell = std::move(shells2);
+                            else if (! shells2.empty()) {
+                                polygons_append(shell, shells2);
+                                // Running the union_ using the Clipper library piece by piece is cheaper
+                                // than running the union_ all at once.
+                                shell = union_(shell);
+                            }
+                        };
+                        // Orca: Layer i's surfaces of one side projected to this layer, k layers away, see above. Sets levels_projected
+                        // if the levels projected them.
+                        auto project = [&](size_t i, size_t k, bool stock_in, ShellSide side, const Polygons &surfaces, bool &levels_projected) {
+                            const Polygons    &layer_holes = cache_top_botom_regions[i].holes;
+                            const ShellLevels *levels      = shell_levels_at(shell_levels, i, side);
+                            if (levels == nullptr) {
+                                if (stock_in) {
+                                    combine_holes(layer_holes);
+                                    combine_shells(surfaces);
+                                }
+                                return;
+                            }
+                            if (stock_in) {
+                                combine_holes(union_(layer_holes, levels->reach));
+                                combine_shells(diff(surfaces, levels->reach));
+                            }
+                            if (const Polygons &level = levels->at(k); ! level.empty()) {
+                                levels_projected = true;
+                                combine_shells(intersection(surfaces, level));
+                                combine_shells(diff(level, layer_holes));
+                            }
+                        };
+                        // Orca: The anchor below is not added where the levels projected the surfaces instead.
+                        auto anchor_outside_levels = [&shell_levels](Polygons anchor_area, size_t i, ShellSide side, bool levels_projected) {
+                            if (const ShellLevels *levels = shell_levels_at(shell_levels, i, side); levels_projected && levels != nullptr)
+                                return diff(anchor_area, levels->reach);
+                            return anchor_area;
+                        };
+                        if (int n_top_layers = counts.top_layers; n_top_layers > 0 || max_top_levels > 1) {
+                            // Gather top regions projected to this layer.
+                            coordf_t print_z = layer->print_z;
+                            int i = int(idx_layer) + 1;
+                            int itop = int(idx_layer) + n_top_layers;
+                            bool at_least_one_top_projected = false;
+                            bool levels_projected           = false;
+                            for (; i < int(cache_top_botom_regions.size()); ++ i) {
+                                const size_t k        = size_t(i) - idx_layer;
+                                const bool   stock_in = n_top_layers > 0 && (i < itop || m_layers[i]->print_z - print_z < counts.top_thickness - EPSILON);
+                                if (! stock_in && k >= max_top_levels)
+                                    break;
+                                project(size_t(i), k, stock_in, ShellSide::Top, cache_top_botom_regions[i].top_surfaces, levels_projected);
+                                at_least_one_top_projected |= stock_in;
+    	                    }
+                            if (n_top_layers > 0 && !at_least_one_top_projected && idx_layer + 1 < cache_top_botom_regions.size()) {
+                                // Lets consider this a special case - with only 1 top solid and minimal shell thickness settings, the
+                                // boundaries of solid layers are not anchored over/under perimeters, so lets fix it by adding at least one
+                                // perimeter width of area
+                                Polygons anchor_area = intersection(expand(cache_top_botom_regions[idx_layer].top_surfaces,
+                                                                           layerm->flow(frExternalPerimeter).scaled_spacing()),
+                                                                    to_polygons(m_layers[idx_layer + 1]->lslices));
+                                combine_shells(anchor_outside_levels(std::move(anchor_area), idx_layer + 1, ShellSide::Top, levels_projected));
+                            }
+    	                }
+                        if (int n_bottom_layers = counts.bottom_layers; n_bottom_layers > 0 || max_bottom_levels > 1) {
+                            // Gather bottom regions projected to this layer.
+                            coordf_t bottom_z = layer->bottom_z();
+                            int i = int(idx_layer) - 1;
+                            int ibottom = int(idx_layer) - n_bottom_layers;
+                            bool at_least_one_bottom_projected = false;
+                            bool levels_projected              = false;
+                            for (; i >= 0; -- i) {
+                                const size_t k        = idx_layer - size_t(i);
+                                const bool   stock_in = n_bottom_layers > 0 &&
+                                    (i > ibottom || bottom_z - m_layers[i]->bottom_z() < counts.bottom_thickness - EPSILON);
+                                if (! stock_in && k >= max_bottom_levels)
+                                    break;
+                                project(size_t(i), k, stock_in, ShellSide::Bottom, cache_top_botom_regions[i].bottom_surfaces, levels_projected);
+                                at_least_one_bottom_projected |= stock_in;
+    	                    }
 
-            if (n_bottom_layers > 0 && !at_least_one_bottom_projected && idx_layer > 0) {
-                Polygons anchor_area = intersection(expand(cache_top_botom_regions[idx_layer].bottom_surfaces,
-                                                           layerm->flow(frExternalPerimeter).scaled_spacing()),
-                                                    to_polygons(m_layers[idx_layer - 1]->lslices));
-                combine_shells(anchor_outside_levels(std::move(anchor_area), idx_layer - 1, ShellSide::Bottom, levels_projected));
-            }
-        }
+                            if (n_bottom_layers > 0 && !at_least_one_bottom_projected && idx_layer > 0) {
+                                Polygons anchor_area = intersection(expand(cache_top_botom_regions[idx_layer].bottom_surfaces,
+                                                                           layerm->flow(frExternalPerimeter).scaled_spacing()),
+                                                                    to_polygons(m_layers[idx_layer - 1]->lslices));
+                                combine_shells(anchor_outside_levels(std::move(anchor_area), idx_layer - 1, ShellSide::Bottom, levels_projected));
+                            }
+    	                }
     };
     std::vector<std::vector<ShellAccumulation>> shell_accumulations(top_bottom_surfaces_all_regions ? num_layers : 0);
     if (! shell_accumulations.empty()) {

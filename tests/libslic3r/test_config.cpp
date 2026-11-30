@@ -258,91 +258,57 @@ SCENARIO("Config ini load/save interface", "[Config]") {
     }
 }
 
-TEST_CASE("The wall count transition defaults to a hard step with a taper ratio of 10", "[Config]")
-{
-    const PrintRegionConfig &defaults = PrintRegionConfig::defaults();
-    CHECK(defaults.wall_loops_transition.value == CountTransition::Hard);
-    CHECK_THAT(defaults.wall_ramp_taper_ratio.value, Catch::Matchers::WithinAbs(10., 1e-9));
-    CHECK(DynamicPrintConfig::full_print_config().opt_serialize("wall_loops_transition") == "hard");
-}
+namespace {
 
-TEST_CASE("The wall count transition survives an INI and a JSON round trip", "[Config]")
+// The settings of the wall and the shell count transitions: each transition key and the taper ratio it ramps with.
+struct CountTransitionKeys
 {
-    DynamicPrintConfig config;
-    config.set_deserialize_strict({
-        { "wall_loops_transition", "ramp" },
-        { "wall_ramp_taper_ratio", 7.5 },
-    });
-    const bool json = GENERATE(false, true);
-    CAPTURE(json);
-    DynamicPrintConfig loaded;
-    if (! json) {
-        ScopedTemporaryFile tmp(".ini");
-        config.save(tmp.string());
-        loaded.load_from_ini(tmp.string(), ForwardCompatibilitySubstitutionRule::Disable);
-    } else {
-        ScopedTemporaryFile tmp(".json");
-        config.save_to_json(tmp.string(), "test_preset", "User", "1.0.0.0");
-        ConfigSubstitutionContext substitutions(ForwardCompatibilitySubstitutionRule::Disable);
-        std::map<std::string, std::string> key_values;
-        std::string reason;
-        REQUIRE(loaded.load_from_json(tmp.string(), substitutions, true, key_values, reason) == 0);
-        CHECK(reason.empty());
-    }
-    REQUIRE(loaded.has("wall_loops_transition"));
-    CHECK(loaded.opt_enum<CountTransition>("wall_loops_transition") == CountTransition::Ramp);
-    CHECK_THAT(loaded.opt_float("wall_ramp_taper_ratio"), Catch::Matchers::WithinAbs(7.5, 1e-9));
-}
+    const char              *name;
+    std::vector<std::string> transitions;
+    std::vector<std::string> taper_ratios;
+};
+const CountTransitionKeys wall_transition_keys { "wall", { "wall_loops_transition" }, { "wall_ramp_taper_ratio" } };
+const CountTransitionKeys shell_transition_keys { "shell", { "top_shell_layers_transition", "bottom_shell_layers_transition" },
+                                                  { "top_shell_ramp_taper_ratio", "bottom_shell_ramp_taper_ratio" } };
 
-TEST_CASE("A config saved without the wall count transition loads as a hard step", "[Config]")
-{
-    ScopedTemporaryFile tmp(".ini");
-    {
-        boost::nowide::ofstream ofs(tmp.string());
-        ofs << "wall_loops = 3\n";
-    }
-    DynamicPrintConfig loaded = DynamicPrintConfig::full_print_config();
-    const ConfigSubstitutions substitutions = loaded.load_from_ini(tmp.string(), ForwardCompatibilitySubstitutionRule::Disable);
-    CHECK(substitutions.empty());
-    PrintRegionConfig region;
-    region.apply(loaded, true);
-    CHECK(region.wall_loops.value == 3);
-    CHECK(region.wall_loops_transition.value == CountTransition::Hard);
-    CHECK_THAT(region.wall_ramp_taper_ratio.value, Catch::Matchers::WithinAbs(10., 1e-9));
-}
+} // namespace
 
-TEST_CASE("The shell count transitions default to a hard step with a taper ratio of 10", "[Config][ShellRamp]")
+TEST_CASE("The count transitions default to a hard step with a taper ratio of 10", "[Config][WallRamp][ShellRamp]")
 {
-    const PrintRegionConfig &defaults = PrintRegionConfig::defaults();
-    CHECK(defaults.top_shell_layers_transition.value == CountTransition::Hard);
-    CHECK(defaults.bottom_shell_layers_transition.value == CountTransition::Hard);
-    CHECK_THAT(defaults.top_shell_ramp_taper_ratio.value, Catch::Matchers::WithinAbs(10., 1e-9));
-    CHECK_THAT(defaults.bottom_shell_ramp_taper_ratio.value, Catch::Matchers::WithinAbs(10., 1e-9));
+    const CountTransitionKeys keys = GENERATE(wall_transition_keys, shell_transition_keys);
+    CAPTURE(keys.name);
     const DynamicPrintConfig full = DynamicPrintConfig::full_print_config();
-    CHECK(full.opt_serialize("top_shell_layers_transition") == "hard");
-    CHECK(full.opt_serialize("bottom_shell_layers_transition") == "hard");
+    for (const std::string &key : keys.transitions) {
+        CAPTURE(key);
+        CHECK(PrintRegionConfig::defaults().option(key)->getInt() == int(CountTransition::Hard));
+        CHECK(full.opt_serialize(key) == "hard");
+    }
+    for (const std::string &key : keys.taper_ratios) {
+        CAPTURE(key);
+        CHECK_THAT(PrintRegionConfig::defaults().option(key)->getFloat(), Catch::Matchers::WithinAbs(10., 1e-9));
+    }
 }
 
-TEST_CASE("The shell count transitions are print preset options", "[Config][ShellRamp]")
+TEST_CASE("The count transitions are print preset options", "[Config][WallRamp][ShellRamp]")
 {
     const std::vector<std::string> &options = Preset::print_options();
-    const std::string key = GENERATE("top_shell_layers_transition", "top_shell_ramp_taper_ratio",
+    const std::string key = GENERATE("wall_loops_transition", "wall_ramp_taper_ratio", "top_shell_layers_transition", "top_shell_ramp_taper_ratio",
                                      "bottom_shell_layers_transition", "bottom_shell_ramp_taper_ratio");
     CAPTURE(key);
     CHECK(std::find(options.begin(), options.end(), key) != options.end());
 }
 
-TEST_CASE("The shell count transitions survive an INI and a JSON round trip with their hard and ramp keys", "[Config][ShellRamp]")
+TEST_CASE("The count transitions survive an INI and a JSON round trip with their hard and ramp keys", "[Config][WallRamp][ShellRamp]")
 {
+    const std::string kind = GENERATE("wall", "shell");
+    const bool        json = GENERATE(false, true);
+    CAPTURE(kind, json);
     DynamicPrintConfig config;
-    config.set_deserialize_strict({
-        { "top_shell_layers_transition", "ramp" },
-        { "top_shell_ramp_taper_ratio", 7.5 },
-        { "bottom_shell_layers_transition", "hard" },
-        { "bottom_shell_ramp_taper_ratio", 2.5 },
-    });
-    const bool json = GENERATE(false, true);
-    CAPTURE(json);
+    if (kind == "wall")
+        config.set_deserialize_strict({ { "wall_loops_transition", "ramp" }, { "wall_ramp_taper_ratio", 7.5 } });
+    else
+        config.set_deserialize_strict({ { "top_shell_layers_transition", "ramp" }, { "top_shell_ramp_taper_ratio", 7.5 },
+                                        { "bottom_shell_layers_transition", "hard" }, { "bottom_shell_ramp_taper_ratio", 2.5 } });
     DynamicPrintConfig loaded;
     if (! json) {
         ScopedTemporaryFile tmp(".ini");
@@ -357,33 +323,38 @@ TEST_CASE("The shell count transitions survive an INI and a JSON round trip with
         REQUIRE(loaded.load_from_json(tmp.string(), substitutions, true, key_values, reason) == 0);
         CHECK(reason.empty());
     }
-    REQUIRE(loaded.has("top_shell_layers_transition"));
-    REQUIRE(loaded.has("bottom_shell_layers_transition"));
-    CHECK(loaded.opt_serialize("top_shell_layers_transition") == "ramp");
-    CHECK(loaded.opt_serialize("bottom_shell_layers_transition") == "hard");
-    CHECK(loaded.opt_enum<CountTransition>("top_shell_layers_transition") == CountTransition::Ramp);
-    CHECK(loaded.opt_enum<CountTransition>("bottom_shell_layers_transition") == CountTransition::Hard);
-    CHECK_THAT(loaded.opt_float("top_shell_ramp_taper_ratio"), Catch::Matchers::WithinAbs(7.5, 1e-9));
-    CHECK_THAT(loaded.opt_float("bottom_shell_ramp_taper_ratio"), Catch::Matchers::WithinAbs(2.5, 1e-9));
+    for (const std::string &key : config.keys()) {
+        CAPTURE(key);
+        REQUIRE(loaded.has(key));
+        CHECK(loaded.opt_serialize(key) == config.opt_serialize(key));
+    }
 }
 
-TEST_CASE("A config saved without the shell count transitions loads as a hard step", "[Config][ShellRamp]")
+TEST_CASE("A config saved without the count transitions loads as a hard step", "[Config][WallRamp][ShellRamp]")
 {
+    struct Variant { CountTransitionKeys keys; const char *count_key; int count; };
+    const Variant variant = GENERATE(Variant{ wall_transition_keys, "wall_loops", 3 }, Variant{ shell_transition_keys, "top_shell_layers", 5 });
+    CAPTURE(variant.keys.name);
+
     ScopedTemporaryFile tmp(".ini");
     {
         boost::nowide::ofstream ofs(tmp.string());
-        ofs << "top_shell_layers = 5\n";
+        ofs << variant.count_key << " = " << variant.count << "\n";
     }
     DynamicPrintConfig loaded = DynamicPrintConfig::full_print_config();
     const ConfigSubstitutions substitutions = loaded.load_from_ini(tmp.string(), ForwardCompatibilitySubstitutionRule::Disable);
     CHECK(substitutions.empty());
     PrintRegionConfig region;
     region.apply(loaded, true);
-    CHECK(region.top_shell_layers.value == 5);
-    CHECK(region.top_shell_layers_transition.value == CountTransition::Hard);
-    CHECK(region.bottom_shell_layers_transition.value == CountTransition::Hard);
-    CHECK_THAT(region.top_shell_ramp_taper_ratio.value, Catch::Matchers::WithinAbs(10., 1e-9));
-    CHECK_THAT(region.bottom_shell_ramp_taper_ratio.value, Catch::Matchers::WithinAbs(10., 1e-9));
+    CHECK(region.option(variant.count_key)->getInt() == variant.count);
+    for (const std::string &key : variant.keys.transitions) {
+        CAPTURE(key);
+        CHECK(region.option(key)->getInt() == int(CountTransition::Hard));
+    }
+    for (const std::string &key : variant.keys.taper_ratios) {
+        CAPTURE(key);
+        CHECK_THAT(region.option(key)->getFloat(), Catch::Matchers::WithinAbs(10., 1e-9));
+    }
 }
 
 TEST_CASE("Flush-volume warning predicate respects used filament transitions", "[Config][Regression]")

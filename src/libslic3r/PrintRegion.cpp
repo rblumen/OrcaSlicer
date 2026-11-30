@@ -4,12 +4,43 @@
 #include "Print.hpp"
 #include <cstddef>
 #include "PrintConfig.hpp"
+#include "ShellDepthField.hpp"
 #include "libslic3r.h"
 #include <cmath>
 #include <vector>
 #include <algorithm>
 
 namespace Slic3r {
+
+ShellRampProfile PrintRegion::shell_ramp_profile(ShellSide side, double layer_height) const
+{
+    if (side == ShellSide::Top)
+        return { m_ramp_key.top_base_layers, m_ramp_key.top_base_thickness, m_config.top_shell_layers.value, m_config.top_shell_thickness.value,
+                 m_config.top_shell_ramp_taper_ratio.value, layer_height };
+    return { m_ramp_key.bottom_base_layers, m_ramp_key.bottom_base_thickness, m_config.bottom_shell_layers.value, m_config.bottom_shell_thickness.value,
+             m_config.bottom_shell_ramp_taper_ratio.value, layer_height };
+}
+
+bool PrintRegion::has_shell_ramp(ShellSide side, double layer_height) const
+{
+    const ShellRampProfile profile = this->shell_ramp_profile(side, layer_height);
+    return profile.base_layers >= 0 && profile.active();
+}
+
+ShellCounts PrintRegion::shell_default_counts(double layer_height) const
+{
+    ShellCounts counts { m_config.top_shell_layers.value, m_config.top_shell_thickness.value,
+                         m_config.bottom_shell_layers.value, m_config.bottom_shell_thickness.value };
+    if (this->has_shell_ramp(ShellSide::Top, layer_height)) {
+        counts.top_layers    = m_ramp_key.top_base_layers;
+        counts.top_thickness = m_ramp_key.top_base_thickness;
+    }
+    if (this->has_shell_ramp(ShellSide::Bottom, layer_height)) {
+        counts.bottom_layers    = m_ramp_key.bottom_base_layers;
+        counts.bottom_thickness = m_ramp_key.bottom_base_thickness;
+    }
+    return counts;
+}
 
 // 1-based extruder identifier for this region and role.
 unsigned int PrintRegion::extruder(FlowRole role) const

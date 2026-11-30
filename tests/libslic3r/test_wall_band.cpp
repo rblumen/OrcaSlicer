@@ -9,13 +9,8 @@
 #include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Polygon.hpp"
-#include "libslic3r/SVG.hpp"
-#include "libslic3r/WallBandShape.hpp"
+#include "libslic3r/WallBand.hpp"
 #include "libslic3r/libslic3r.h"
-
-#include <boost/filesystem/operations.hpp>
-#include <boost/filesystem/path.hpp>
-#include <boost/nowide/cstdlib.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -154,7 +149,7 @@ void check_band_and_inner(const WallBand &band, const ExPolygon &island)
 
 } // namespace
 
-TEST_CASE("A constant thickness gives the band of a uniform inward offset", "[WallBand][WallBandShape]")
+TEST_CASE("A constant thickness gives the band of a uniform inward offset", "[WallBand]")
 {
     ExPolygon plate_with_hole = rectangle_mm(0., 0., 60., 30.);
     plate_with_hole.holes.emplace_back(hole_mm(Vec2d(15., 15.), 3.25));
@@ -173,7 +168,7 @@ TEST_CASE("A constant thickness gives the band of a uniform inward offset", "[Wa
     check_band_and_inner(*band, island);
 }
 
-TEST_CASE("The sampler gets the normals pointing out of the material", "[WallBand][WallBandShape]")
+TEST_CASE("The sampler gets the normals pointing out of the material", "[WallBand]")
 {
     const Vec2d center(15., 15.);
     ExPolygon   island = rectangle_mm(0., 0., 60., 30.);
@@ -201,7 +196,7 @@ TEST_CASE("The sampler gets the normals pointing out of the material", "[WallBan
     }
 }
 
-TEST_CASE("The band width follows a thickness that ramps along the contour", "[WallBand][WallBandShape]")
+TEST_CASE("The band width follows a thickness that ramps along the contour", "[WallBand]")
 {
     // A 60 x 20 mm rectangle, zone at x <= 20 mm, ramp over 9 mm. Thickening: 4w zone on 2w walls.
     // Thinning: 2w zone on 4w walls.
@@ -227,7 +222,7 @@ TEST_CASE("The band width follows a thickness that ramps along the contour", "[W
     check_band_and_inner(*band, island);
 }
 
-TEST_CASE("A step in thickness between neighbouring samples gives a step in the band", "[WallBand][WallBandShape]")
+TEST_CASE("A step in thickness between neighbouring samples gives a step in the band", "[WallBand]")
 {
     // 4w walls left of x = 30 mm, 2w walls from there on, on a base of 2w.
     const double height = 20.;
@@ -247,7 +242,7 @@ TEST_CASE("A step in thickness between neighbouring samples gives a step in the 
     check_band_and_inner(*band, island);
 }
 
-TEST_CASE("A ramp down to no walls ends the band without slivers", "[WallBand][WallBandShape]")
+TEST_CASE("A ramp down to no walls ends the band without slivers", "[WallBand]")
 {
     // A 60 x 20 mm rectangle with 2w walls, and a zone with no walls at x >= 29 mm reached over a 9 mm ramp.
     const double ramp_start = 20.;
@@ -281,7 +276,7 @@ TEST_CASE("A ramp down to no walls ends the band without slivers", "[WallBand][W
     check_band_and_inner(*band, island);
 }
 
-TEST_CASE("An island with no walls anywhere has an empty band", "[WallBand][WallBandShape]")
+TEST_CASE("An island with no walls anywhere has an empty band", "[WallBand]")
 {
     ExPolygon island = rectangle_mm(0., 0., 60., 30.);
     island.holes.emplace_back(hole_mm(Vec2d(15., 15.), 3.25));
@@ -294,7 +289,7 @@ TEST_CASE("An island with no walls anywhere has an empty band", "[WallBand][Wall
     CHECK(band->inner.front().holes.size() == island.holes.size());
 }
 
-TEST_CASE("The band around a hole has the hole's thickness", "[WallBand][WallBandShape]")
+TEST_CASE("The band around a hole has the hole's thickness", "[WallBand]")
 {
     // A plate with a 6.5 mm hole and 2w walls, with a 4w zone within 10 mm of the hole's center and a 9 mm ramp.
     const Vec2d  center(15., 15.);
@@ -317,7 +312,7 @@ TEST_CASE("The band around a hole has the hole's thickness", "[WallBand][WallBan
     check_band_and_inner(*band, island);
 }
 
-TEST_CASE("The band around a hole follows a thickness that varies around it", "[WallBand][WallBandShape]")
+TEST_CASE("The band around a hole follows a thickness that varies around it", "[WallBand]")
 {
     // t goes from 2w on the hole's left side to 4w on its right side, on a base of 2w.
     const Vec2d  center(15., 15.);
@@ -337,7 +332,7 @@ TEST_CASE("The band around a hole follows a thickness that varies around it", "[
     check_band_and_inner(*band, island);
 }
 
-TEST_CASE("Bands of a hole and of the contour merge where they are close", "[WallBand][WallBandShape]")
+TEST_CASE("Bands of a hole and of the contour merge where they are close", "[WallBand]")
 {
     // The hole's edge is 3 mm from the left side, under the 2 * 4w = 3.6 mm of the two bands.
     const Vec2d center(5., 10.);
@@ -354,7 +349,7 @@ TEST_CASE("Bands of a hole and of the contour merge where they are close", "[Wal
     check_band_and_inner(*band, island);
 }
 
-TEST_CASE("Shifting the thickness lookup moves the ramp by the shift", "[WallBand][WallBandShape]")
+TEST_CASE("Shifting the thickness lookup moves the ramp by the shift", "[WallBand]")
 {
     // Brick bond: the caller shifts d by +delta or -delta, delta = rho * w / 4 with rho = 10.
     const double delta = GENERATE(10. * W / 4., - 10. * W / 4.);
@@ -379,7 +374,7 @@ TEST_CASE("Shifting the thickness lookup moves the ramp by the shift", "[WallBan
     CHECK_THAT(crossing_shifted - crossing, WithinAbs(delta, WIDTH_TOLERANCE));
 }
 
-TEST_CASE("The band follows a ramp along a curved contour", "[WallBand][WallBandShape]")
+TEST_CASE("The band follows a ramp along a curved contour", "[WallBand]")
 {
     // A disc of radius 10 mm with t ramping from 4w at x = -5 mm to 2w at x = 4 mm, on a base of 2w.
     ExPolygon island;
@@ -400,7 +395,7 @@ TEST_CASE("The band follows a ramp along a curved contour", "[WallBand][WallBand
     check_band_and_inner(*band, island);
 }
 
-TEST_CASE("A sharp convex corner is all band up to its tip", "[WallBand][WallBandShape]")
+TEST_CASE("A sharp convex corner is all band up to its tip", "[WallBand]")
 {
     // An isosceles triangle with a 20 degree tip at the origin, 30 mm long.
     const double half_angle = 10. * PI / 180.;
@@ -422,7 +417,7 @@ TEST_CASE("A sharp convex corner is all band up to its tip", "[WallBand][WallBan
     check_band_and_inner(*band, island);
 }
 
-TEST_CASE("No band is built where the thickness is the base thickness everywhere", "[WallBand][WallBandShape]")
+TEST_CASE("No band is built where the thickness is the base thickness everywhere", "[WallBand]")
 {
     ExPolygon island = rectangle_mm(0., 0., 60., 30.);
     island.holes.emplace_back(hole_mm(Vec2d(15., 15.), 3.25));
@@ -435,7 +430,7 @@ TEST_CASE("No band is built where the thickness is the base thickness everywhere
     CHECK_FALSE(build_wall_band(island, sampler([t](const Vec2d &) { return t; }, base), params).has_value());
 }
 
-TEST_CASE("No band is built where parts with different wall counts meet and there is no zone", "[WallBand][WallBandShape]")
+TEST_CASE("No band is built where parts with different wall counts meet and there is no zone", "[WallBand]")
 {
     // Two adjacent stretches of contour: 2w walls at x < 30 mm, 3w walls from there on.
     const ExPolygon island = rectangle_mm(0., 0., 60., 30.);
@@ -444,7 +439,7 @@ TEST_CASE("No band is built where parts with different wall counts meet and ther
     CHECK_FALSE(build_wall_band(island, sampler(base, base), band_params()).has_value());
 }
 
-TEST_CASE("An island narrower than twice the thickness is all band", "[WallBand][WallBandShape]")
+TEST_CASE("An island narrower than twice the thickness is all band", "[WallBand]")
 {
     // 1.5 mm wide, under 2 * 4w = 3.6 mm; and 0.2 mm wide, under the minimum band width as well.
     const double width = GENERATE(1.5, 0.2);
@@ -454,58 +449,4 @@ TEST_CASE("An island narrower than twice the thickness is all band", "[WallBand]
     REQUIRE(band.has_value());
     CHECK(band->inner.empty());
     CHECK_THAT(area(band->band), WithinRel(island.area(), 1e-6));
-}
-
-// Hidden because it is there to write SVGs of a coupon layer for eyeballing the ramp. They are
-// written only when ORCA_TEST_SVG_DIR names the directory to put them in.
-TEST_CASE("A coupon layer band ramps away from the zone around the hole", "[WallBand][WallBandShape][.]")
-{
-    // 190 x 35 mm coupon with 2w walls and a 6.5 mm hole at (15, 17.5). The zone is within R 20 of
-    // the hole's center, and the ramp to the base runs over L_r = |N_zone - N0| * rho * w = 9 mm. The
-    // 2D distance from the R 20 circle stands in for the geodesic distance d.
-    // Reinforced: a 4w zone, drawn for the even and the odd layer of the brick bond.
-    // Thinned: a zone with no walls.
-    struct CouponLayer { std::string name; double zone_walls; double shift; };
-    const double rho = 10.;
-    const double ramp_length = 2. * rho * W;
-    const double delta = rho * W / 4.;
-    const CouponLayer layers[] = { { "reinforced_even", 4., delta }, { "reinforced_odd", 4., - delta }, { "no_walls", 0., 0. } };
-    const Vec2d  center(15., 17.5);
-    const double zone_radius = 20.;
-    ExPolygon    island = rectangle_mm(0., 0., 190., 35.);
-    island.holes.emplace_back(hole_mm(center, 3.25));
-
-    const char *svg_dir = boost::nowide::getenv("ORCA_TEST_SVG_DIR");
-    if (svg_dir != nullptr)
-        boost::filesystem::create_directories(svg_dir);
-
-    for (const CouponLayer &layer : layers) {
-        const FieldMm t = [&](const Vec2d &pt) {
-            return ramp_thickness((pt - center).norm() - zone_radius + layer.shift, ramp_length, layer.zone_walls * W, 2. * W);
-        };
-        const std::optional<WallBand> band = build_wall_band(island, sampler(t, 2. * W), band_params());
-        REQUIRE(band.has_value());
-        // The zone's thickness next to the hole, the base thickness at the far end.
-        CHECK_THAT(first_hit_mm(band->inner, Vec2d(150., 35.), Vec2d(0., -1.)), WithinAbs(2. * W, WIDTH_TOLERANCE));
-        if (layer.zone_walls > 0.)
-            CHECK_THAT(first_hit_mm(band->inner, Vec2d(15., 35.), Vec2d(0., -1.)), WithinAbs(layer.zone_walls * W, WIDTH_TOLERANCE));
-        else
-            CHECK(strictly_inside(band->inner, Vec2d(15., 35. - 0.01)));
-        check_band_and_inner(*band, island);
-
-        if (svg_dir == nullptr)
-            continue;
-        const std::string path = (boost::filesystem::path(svg_dir) / ("wall_band_coupon_" + layer.name + ".svg")).string();
-        SVG svg(path, get_extents(island));
-        svg.draw(band->inner, "#e8e8e8");
-        svg.draw(band->band, "#f08c00");
-        svg.draw_outline(island, "black", "black", scale_(0.05));
-        svg.draw_outline(band->band, "#1c7ed6", "#1c7ed6", scale_(0.03));
-        // The zone's edge and the end of the ramp, before the brick-bond shift.
-        svg.draw_outline(hole_mm(center, zone_radius), "#2f9e44", scale_(0.03));
-        svg.draw_outline(hole_mm(center, zone_radius + ramp_length), "#e03131", scale_(0.03));
-        svg.Close();
-        INFO("SVG written to " << path);
-        CHECK(boost::filesystem::exists(path));
-    }
 }

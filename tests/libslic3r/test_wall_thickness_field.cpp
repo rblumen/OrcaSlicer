@@ -1,16 +1,14 @@
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstddef>
-#include <iostream>
+#include <cstdlib>
 #include <memory>
-#include <ratio>
-#include <sstream>
 #include <utility>
 #include <vector>
 
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <tbb/blocked_range.h>
@@ -20,6 +18,7 @@
 #include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Polygon.hpp"
+#include "libslic3r/SurfaceZoneDistance.hpp"
 #include "libslic3r/Tesselate.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/WallThicknessField.hpp"
@@ -76,19 +75,32 @@ WallRampZone ramp_zone(indexed_triangle_set mesh, int base_wall_loops, int wall_
 WallThicknessFieldParams test_params()
 {
     WallThicknessFieldParams params;
-    params.bead_width              = W;
-    params.max_shift_fraction      = 0.25;
-    params.max_edge_fraction       = 0.5;
-    params.coarse_edge_fraction    = 1.;
-    params.edge_growth             = 0.1;
-    params.surface_tolerance       = 0.5;
-    params.contour_offset_fraction = 0.5;
+    params.bead_width        = W;
+    params.surface_tolerance = 0.5;
     return params;
 }
 
 std::shared_ptr<const WallThicknessField> build_on(const indexed_triangle_set &part, const std::vector<WallRampZone> &zones)
 {
     return WallThicknessField::build({ part }, zones, test_params());
+}
+
+// The distance of one zone on the part, with the limits and edge lengths WallThicknessField::build() gives it.
+SurfaceZoneDistance zone_distance(const indexed_triangle_set &part, const WallRampZone &zone)
+{
+    SurfaceZoneDistanceParams params;
+    params.fine_edge         = WallThicknessField::max_edge_fraction * W;
+    params.coarse_edge       = WallThicknessField::coarse_edge_fraction * W;
+    params.edge_growth       = WallThicknessField::edge_growth;
+    params.surface_tolerance = test_params().surface_tolerance;
+    params.inside_limit      = WallThicknessField::max_shift_fraction * zone.taper_ratio * W;
+    params.outside_limit     = std::abs(zone.wall_loops - zone.base_wall_loops) * zone.taper_ratio * W + params.inside_limit;
+    return SurfaceZoneDistance::build(part, zone.mesh, params);
+}
+
+double thickness_at(const WallThicknessField &field, const Vec3d &p, double shift_fraction, double default_base)
+{
+    return field.at(p, shift_fraction, default_base).thickness;
 }
 
 // A prism of the given section, from z = 0 to height.
@@ -225,16 +237,14 @@ TEST_CASE("Distance on a plate from a cylinder modifier through it is the distan
 {
     const double radius = 8.;
     // Ramp length 2 * 10 * 0.45 = 9 mm, resolved from 1.125 mm inside the circle to 10.125 mm outside.
-    const auto field = build_on(make_plate(), { ramp_zone(plate_cylinder(radius), 2, 4, 10.) });
-    REQUIRE(field);
-    REQUIRE(field->zone_active(0));
-    REQUIRE_THAT(field->ramp_length(0), WithinAbs(9., 1e-9));
+    const SurfaceZoneDistance distance_to_zone = zone_distance(make_plate(), ramp_zone(plate_cylinder(radius), 2, 4, 10.));
+    REQUIRE(distance_to_zone.active());
 
     for (double z : { 0., PLATE_HEIGHT })
         for (double angle : { 0., 33., 90., 147., 200., 285. })
             for (double distance : { - 1., - 0.4, 0., 0.3, 1., 2.5, 4.5, 7., 9., 10. }) {
                 CAPTURE(z, angle, distance);
-                CHECK_THAT(field->signed_distance(0, plate_point(radius + distance, angle, z)), IsDistance(distance));
+                CHECK_THAT(distance_to_zone.signed_distance(plate_point(radius + distance, angle, z)), IsDistance(distance));
             }
 }
 
@@ -242,13 +252,13 @@ TEST_CASE("Distance saturates beyond the range the thickness depends on", "[Wall
 {
     const double radius = 8.;
     // Ramp length 2 * 4 * 0.45 = 3.6 mm and the largest shift 0.25 * 4 * 0.45 = 0.45 mm.
-    const auto field = build_on(make_plate(), { ramp_zone(plate_cylinder(radius), 2, 4, 4.) });
-    REQUIRE(field);
+    const SurfaceZoneDistance distance = zone_distance(make_plate(), ramp_zone(plate_cylinder(radius), 2, 4, 4.));
+    REQUIRE(distance.active());
 
-    CHECK_THAT(field->signed_distance(0, plate_point(0., 0.)), WithinAbs(- 0.45, 1e-6));
-    CHECK_THAT(field->signed_distance(0, plate_point(radius - 3., 70.)), WithinAbs(- 0.45, 1e-6));
-    CHECK_THAT(field->signed_distance(0, plate_point(radius + 8., 70.)), WithinAbs(4.05, 1e-6));
-    CHECK_THAT(field->signed_distance(0, Vec3d(1., 1., PLATE_HEIGHT)), WithinAbs(4.05, 1e-6));
+    CHECK_THAT(distance.signed_distance(plate_point(0., 0.)), WithinAbs(- 0.45, 1e-6));
+    CHECK_THAT(distance.signed_distance(plate_point(radius - 3., 70.)), WithinAbs(- 0.45, 1e-6));
+    CHECK_THAT(distance.signed_distance(plate_point(radius + 8., 70.)), WithinAbs(4.05, 1e-6));
+    CHECK_THAT(distance.signed_distance(Vec3d(1., 1., PLATE_HEIGHT)), WithinAbs(4.05, 1e-6));
 }
 
 TEST_CASE("Distance across the bend of an L bracket is the unfolded distance", "[WallBand]")
@@ -258,12 +268,12 @@ TEST_CASE("Distance across the bend of an L bracket is the unfolded distance", "
 
     // The zone is the end of the horizontal leg beyond x = 12. Ramp length 2 * 20 * 0.45 = 18 mm.
     const double boundary_x = 12.;
-    const auto   field      = build_on(bracket, { ramp_zone(box_between(Vec3d(boundary_x, - 5., - 5.), Vec3d(50., 25., 10.)), 2, 4, 20.) });
-    REQUIRE(field);
+    const SurfaceZoneDistance distance = zone_distance(bracket, ramp_zone(box_between(Vec3d(boundary_x, - 5., - 5.), Vec3d(50., 25., 10.)), 2, 4, 20.));
+    REQUIRE(distance.active());
 
-    auto check = [&field](const Vec3d &point, double expected) {
+    auto check = [&distance](const Vec3d &point, double expected) {
         CAPTURE(point.x(), point.y(), point.z(), expected);
-        CHECK_THAT(field->signed_distance(0, point), IsDistance(expected));
+        CHECK_THAT(distance.signed_distance(point), IsDistance(expected));
     };
     for (double y : { 4., 10., 15. }) {
         // Inside the zone, and towards the bend along the bottom face.
@@ -297,11 +307,11 @@ TEST_CASE("Distance around a slot is longer than the straight line through it", 
     slot.reverse();
     section.holes.emplace_back(std::move(slot));
     // Ramp length 2 * 40 * 0.45 = 36 mm.
-    const auto field = build_on(make_prism(section, 4.), { ramp_zone(box_between(Vec3d(- 5., - 5., - 5.), Vec3d(20., 45., 10.)), 2, 4, 40.) });
-    REQUIRE(field);
+    const SurfaceZoneDistance zone = zone_distance(make_prism(section, 4.), ramp_zone(box_between(Vec3d(- 5., - 5., - 5.), Vec3d(20., 45., 10.)), 2, 4, 40.));
+    REQUIRE(zone.active());
 
     const double geodesic = std::hypot(8., 5.) + 12.;
-    const double distance = field->signed_distance(0, Vec3d(40., 30., 4.));
+    const double distance = zone.signed_distance(Vec3d(40., 30., 4.));
     CHECK_THAT(distance, WithinRel(geodesic, 0.05));
     CHECK(distance > 20.8);
 }
@@ -314,17 +324,16 @@ TEST_CASE("Thickness on a plate takes the ramp's values at its start, middle and
     const auto   field       = build_on(make_plate(), { ramp_zone(plate_cylinder(radius), 2, 4, 10.) });
     REQUIRE(field);
 
-    CHECK_THAT(field->min_thickness(), WithinAbs(2 * W, 1e-12));
     CHECK_THAT(field->max_thickness(), WithinAbs(4 * W, 1e-12));
     const double base = 2 * W;
     for (double angle : { 10., 120., 250. }) {
         CAPTURE(angle);
-        CHECK_THAT(field->thickness(plate_point(0., angle), 0., base), WithinAbs(4 * W, 1e-9));
-        CHECK_THAT(field->thickness(plate_point(radius - 2., angle), 0., base), WithinAbs(4 * W, 1e-9));
-        CHECK_THAT(field->thickness(plate_point(radius, angle), 0., base), WithinAbs(4 * W, 0.01));
-        CHECK_THAT(field->thickness(plate_point(radius + ramp_length / 2., angle), 0., base), WithinAbs(3 * W, 0.01));
-        CHECK_THAT(field->thickness(plate_point(radius + ramp_length, angle), 0., base), WithinAbs(2 * W, 0.02));
-        CHECK_THAT(field->thickness(plate_point(radius + ramp_length + 2., angle), 0., base), WithinAbs(2 * W, 1e-9));
+        CHECK_THAT(thickness_at(*field, plate_point(0., angle), 0., base), WithinAbs(4 * W, 1e-9));
+        CHECK_THAT(thickness_at(*field, plate_point(radius - 2., angle), 0., base), WithinAbs(4 * W, 1e-9));
+        CHECK_THAT(thickness_at(*field, plate_point(radius, angle), 0., base), WithinAbs(4 * W, 0.01));
+        CHECK_THAT(thickness_at(*field, plate_point(radius + ramp_length / 2., angle), 0., base), WithinAbs(3 * W, 0.01));
+        CHECK_THAT(thickness_at(*field, plate_point(radius + ramp_length, angle), 0., base), WithinAbs(2 * W, 0.02));
+        CHECK_THAT(thickness_at(*field, plate_point(radius + ramp_length + 2., angle), 0., base), WithinAbs(2 * W, 1e-9));
         // The base is the zone's N0 in the zone and on its ramp, and the caller's default elsewhere.
         CHECK_THAT(field->at(plate_point(radius + ramp_length / 2., angle), 0., 7.).base, WithinAbs(2 * W, 1e-12));
         CHECK_THAT(field->at(plate_point(radius + ramp_length + 2., angle), 0., 7.).base, WithinAbs(7., 1e-12));
@@ -343,13 +352,17 @@ TEST_CASE("A shift slides the ramp along the surface by that fraction of the tap
     for (double angle : { 45., 190. }) {
         CAPTURE(angle);
         // The ramp starts and ends that much earlier with a positive shift, later with a negative one.
-        CHECK_THAT(field->thickness(plate_point(radius, angle), 0.25, base), WithinAbs(4 * W - 0.1125, 0.01));
-        CHECK_THAT(field->thickness(plate_point(radius - shift, angle), 0.25, base), WithinAbs(4 * W, 0.01));
-        CHECK_THAT(field->thickness(plate_point(radius + shift, angle), - 0.25, base), WithinAbs(4 * W, 0.01));
-        CHECK_THAT(field->thickness(plate_point(radius + ramp_length, angle), - 0.25, base), WithinAbs(2 * W + 0.1125, 0.02));
-        CHECK_THAT(field->thickness(plate_point(radius + ramp_length - shift, angle), 0.25, base), WithinAbs(2 * W, 0.02));
+        CHECK_THAT(thickness_at(*field, plate_point(radius, angle), 0.25, base), WithinAbs(4 * W - 0.1125, 0.01));
+        CHECK_THAT(thickness_at(*field, plate_point(radius - shift, angle), 0.25, base), WithinAbs(4 * W, 0.01));
+        CHECK_THAT(thickness_at(*field, plate_point(radius + shift, angle), - 0.25, base), WithinAbs(4 * W, 0.01));
+        CHECK_THAT(thickness_at(*field, plate_point(radius + ramp_length, angle), - 0.25, base), WithinAbs(2 * W + 0.1125, 0.02));
+        CHECK_THAT(thickness_at(*field, plate_point(radius + ramp_length - shift, angle), 0.25, base), WithinAbs(2 * W, 0.02));
         // A shift beyond the largest one the field was built for is clamped to it.
-        CHECK_THAT(field->thickness(plate_point(radius, angle), 1., base), WithinAbs(4 * W - 0.1125, 0.01));
+        CHECK_THAT(thickness_at(*field, plate_point(radius, angle), 1., base), WithinAbs(4 * W - 0.1125, 0.01));
+        // The distance saturates 1.125 mm past the end of the ramp, so a negative shift still leaves all of the base's walls
+        // there. A limit that stopped at the end of the ramp would leave part of a bead.
+        CHECK_THAT(thickness_at(*field, plate_point(radius + ramp_length + 2., angle), - 0.25, base), WithinAbs(2 * W, 0.01));
+        CHECK_THAT(thickness_at(*field, plate_point(radius + ramp_length + 3., angle), - 0.25, base), WithinAbs(2 * W, 0.01));
     }
 }
 
@@ -387,33 +400,57 @@ TEST_CASE("Only the zones that reach the surface are active", "[WallBand]")
     });
     REQUIRE(field);
 
-    CHECK(field->zone_count() == 2);
-    CHECK_FALSE(field->zone_active(0));
-    CHECK(field->zone_active(1));
+    // The buried zone's 6 walls would be the thickest.
     CHECK_THAT(field->max_thickness(), WithinAbs(4 * W, 1e-12));
-    CHECK_THAT(field->thickness(plate_point(0., 0.), 0., 2 * W), WithinAbs(4 * W, 1e-9));
+    CHECK_THAT(thickness_at(*field, plate_point(0., 0.), 0., 2 * W), WithinAbs(4 * W, 1e-9));
 }
 
-TEST_CASE("Where zones overlap the thickness is that of the larger wall count", "[WallBand]")
+// A wide zone with a ramp of 10 bead widths per wall, and a narrow one with a ramp of 2 per wall, centered 10 mm off the
+// first so that it straddles its boundary, both changing the same base. Each zone is compared with its own base.
+TEST_CASE("Where zones overlap the thicker walls win, and of two thinning zones the thinner", "[WallBand]")
 {
-    // A wide zone of 4 walls with a 9 mm ramp, and a narrow one of 6 walls with a ramp of
-    // 4 * 2 * 0.45 = 3.6 mm, centered 10 mm off the first so that it straddles its boundary.
-    const double wide_radius = 14., narrow_radius = 5., narrow_offset = 10., base = 2 * W;
-    const auto   field = build_on(make_plate(), { ramp_zone(plate_cylinder(wide_radius), 2, 4, 10.),
-                                                  ramp_zone(plate_cylinder(narrow_radius, narrow_offset), 2, 6, 2.) });
+    // The walls at plate_point(radius, angle), to within the tolerance.
+    struct Check { double radius; double angle; double walls; double tolerance; };
+    struct Variant { const char *name; int base; int wide; int narrow; int max_walls; std::vector<Check> checks; };
+    const Variant variant = GENERATE(
+        // 4 walls with a 9 mm ramp, and 6 with a ramp of 4 * 2 * 0.45 = 3.6 mm.
+        Variant{ "two thickening zones", 2, 4, 6, 6, {
+            // Inside both zones, and inside the narrow one 0.5 mm outside the wide one.
+            { 10., 0., 6., 1e-9 }, { 14.5, 0., 6., 1e-9 },
+            // Inside the wide zone only, beyond the ramp of the narrow one.
+            { 8., 180., 4., 1e-9 },
+            // Inside the wide zone, 1.8 mm outside the narrow one, half way down its ramp from 6 to 2 walls.
+            { 3.2, 0., 4., 0.03 },
+            // 0.9 mm outside the narrow zone its ramp has dropped one bead of four; the wide zone's 4 walls are fewer.
+            { 4.1, 0., 5., 0.03 } } },
+        // None with a 9 mm ramp, and 4 with a ramp of 2 * 2 * 0.45 = 1.8 mm.
+        Variant{ "a thickening zone over a thinning one", 2, 0, 4, 4, {
+            { 10., 0., 4., 1e-9 }, { 14.5, 0., 4., 1e-9 },
+            // Inside the wide zone, half way down the narrow zone's ramp: one bead above the base.
+            { 4.1, 0., 3., 0.03 },
+            { 8., 180., 0., 1e-9 } } },
+        // From 4 walls, 2 with a 9 mm ramp, and 1 with a ramp of 3 * 2 * 0.45 = 2.7 mm.
+        Variant{ "two thinning zones", 4, 2, 1, 4, {
+            { 10., 0., 1., 1e-9 }, { 14.5, 0., 1., 1e-9 },
+            // Half way up the narrow zone's ramp, where it is thicker than the wide zone.
+            { 3.65, 0., 2., 1e-9 },
+            // A sixth of the way up the narrow zone's ramp it is thinner than the wide zone's 2 walls.
+            { 4.55, 0., 1.5, 0.03 },
+            { 8., 180., 2., 1e-9 } } });
+    CAPTURE(variant.name);
+
+    const double wide_radius = 14., narrow_radius = 5., narrow_offset = 10., base = variant.base * W;
+    const auto   field = build_on(make_plate(), { ramp_zone(plate_cylinder(wide_radius), variant.base, variant.wide, 10.),
+                                                  ramp_zone(plate_cylinder(narrow_radius, narrow_offset), variant.base, variant.narrow, 2.) });
     REQUIRE(field);
 
-    CHECK_THAT(field->max_thickness(), WithinAbs(6 * W, 1e-12));
-    // Inside both zones.
-    CHECK_THAT(field->thickness(plate_point(narrow_offset, 0.), 0., base), WithinAbs(6 * W, 1e-9));
-    // Inside the narrow zone, 0.5 mm outside the wide one.
-    CHECK_THAT(field->thickness(plate_point(wide_radius + 0.5, 0.), 0., base), WithinAbs(6 * W, 1e-9));
-    // Inside the wide zone only, beyond the ramp of the narrow one.
-    CHECK_THAT(field->thickness(plate_point(8., 180.), 0., base), WithinAbs(4 * W, 1e-9));
-    // Inside the wide zone, 1.8 mm outside the narrow one, half way down its ramp from 6 to 2 walls.
-    CHECK_THAT(field->thickness(plate_point(narrow_offset - narrow_radius - 1.8, 0.), 0., base), WithinAbs(4 * W, 0.03));
-    // 0.9 mm outside the narrow zone its ramp has dropped one bead of four; the wide zone's 4 walls are fewer.
-    CHECK_THAT(field->thickness(plate_point(narrow_offset - narrow_radius - 0.9, 0.), 0., base), WithinAbs(5 * W, 0.03));
+    CHECK_THAT(field->max_thickness(), WithinAbs(variant.max_walls * W, 1e-12));
+    for (const Check &check : variant.checks) {
+        CAPTURE(check.radius, check.angle);
+        const WallThickness t = field->at(plate_point(check.radius, check.angle), 0., base);
+        CHECK_THAT(t.thickness, WithinAbs(check.walls * W, check.tolerance));
+        CHECK_THAT(t.base, WithinAbs(base, 1e-12));
+    }
 }
 
 TEST_CASE("A thinning zone has its wall count inside and ramps back up to the base count", "[WallBand]")
@@ -423,19 +460,17 @@ TEST_CASE("A thinning zone has its wall count inside and ramps back up to the ba
     const double ramp_length = 9., base = 4 * W;
     const auto   field       = build_on(make_plate(), { ramp_zone(plate_cylinder(radius), 4, 2, 10.) });
     REQUIRE(field);
-    REQUIRE_THAT(field->ramp_length(0), WithinAbs(ramp_length, 1e-9));
 
-    CHECK_THAT(field->min_thickness(), WithinAbs(2 * W, 1e-12));
     CHECK_THAT(field->max_thickness(), WithinAbs(4 * W, 1e-12));
     for (double angle : { 30., 160., 300. }) {
         CAPTURE(angle);
-        CHECK_THAT(field->thickness(plate_point(radius - 3., angle), 0., base), WithinAbs(2 * W, 1e-9));
+        CHECK_THAT(thickness_at(*field, plate_point(radius - 3., angle), 0., base), WithinAbs(2 * W, 1e-9));
         CHECK_THAT(field->at(plate_point(radius - 3., angle), 0., base).base, WithinAbs(4 * W, 1e-12));
         for (double distance : { 0., ramp_length / 4., ramp_length / 2., 3. * ramp_length / 4. }) {
             CAPTURE(distance);
-            CHECK_THAT(field->thickness(plate_point(radius + distance, angle), 0., base), WithinAbs(W * (2. + 2. * distance / ramp_length), 0.02));
+            CHECK_THAT(thickness_at(*field, plate_point(radius + distance, angle), 0., base), WithinAbs(W * (2. + 2. * distance / ramp_length), 0.02));
         }
-        CHECK_THAT(field->thickness(plate_point(radius + ramp_length + 2., angle), 0., base), WithinAbs(4 * W, 1e-9));
+        CHECK_THAT(thickness_at(*field, plate_point(radius + ramp_length + 2., angle), 0., base), WithinAbs(4 * W, 1e-9));
     }
 }
 
@@ -447,56 +482,13 @@ TEST_CASE("A zone without walls has none inside and ramps up to the base count",
     const auto   field       = build_on(make_plate(), { ramp_zone(plate_cylinder(radius), 2, 0, 10.) });
     REQUIRE(field);
 
-    CHECK_THAT(field->min_thickness(), WithinAbs(0., 1e-12));
     for (double angle : { 0., 135., 270. }) {
         CAPTURE(angle);
-        CHECK_THAT(field->thickness(plate_point(0., angle), 0., base), WithinAbs(0., 1e-9));
-        CHECK_THAT(field->thickness(plate_point(radius - 2., angle), 0., base), WithinAbs(0., 1e-9));
-        CHECK_THAT(field->thickness(plate_point(radius + ramp_length / 2., angle), 0., base), WithinAbs(W, 0.02));
-        CHECK_THAT(field->thickness(plate_point(radius + ramp_length + 2., angle), 0., base), WithinAbs(2 * W, 1e-9));
+        CHECK_THAT(thickness_at(*field, plate_point(0., angle), 0., base), WithinAbs(0., 1e-9));
+        CHECK_THAT(thickness_at(*field, plate_point(radius - 2., angle), 0., base), WithinAbs(0., 1e-9));
+        CHECK_THAT(thickness_at(*field, plate_point(radius + ramp_length / 2., angle), 0., base), WithinAbs(W, 0.02));
+        CHECK_THAT(thickness_at(*field, plate_point(radius + ramp_length + 2., angle), 0., base), WithinAbs(2 * W, 1e-9));
     }
-}
-
-TEST_CASE("Where a thickening zone overlaps a thinning one the thicker wins", "[WallBand]")
-{
-    // A wide zone without walls and a 9 mm ramp, and a narrow zone of 4 walls with a ramp of
-    // 2 * 2 * 0.45 = 1.8 mm, centered 10 mm off the first so that it straddles its boundary.
-    const double wide_radius = 14., narrow_radius = 5., narrow_offset = 10., base = 2 * W;
-    const auto   field = build_on(make_plate(), { ramp_zone(plate_cylinder(wide_radius), 2, 0, 10.),
-                                                  ramp_zone(plate_cylinder(narrow_radius, narrow_offset), 2, 4, 2.) });
-    REQUIRE(field);
-
-    CHECK_THAT(field->min_thickness(), WithinAbs(0., 1e-12));
-    CHECK_THAT(field->max_thickness(), WithinAbs(4 * W, 1e-12));
-    // Inside both zones, and inside the narrow one just outside the wide one.
-    CHECK_THAT(field->thickness(plate_point(narrow_offset, 0.), 0., base), WithinAbs(4 * W, 1e-9));
-    CHECK_THAT(field->thickness(plate_point(wide_radius + 0.5, 0.), 0., base), WithinAbs(4 * W, 1e-9));
-    // Inside the wide zone, half way down the narrow zone's ramp: one bead above the base.
-    CHECK_THAT(field->thickness(plate_point(narrow_offset - narrow_radius - 0.9, 0.), 0., base), WithinAbs(3 * W, 0.03));
-    CHECK_THAT(field->at(plate_point(narrow_offset - narrow_radius - 0.9, 0.), 0., base).base, WithinAbs(2 * W, 1e-12));
-    // Inside the wide zone only, beyond the narrow zone's ramp.
-    CHECK_THAT(field->thickness(plate_point(8., 180.), 0., base), WithinAbs(0., 1e-9));
-}
-
-TEST_CASE("Where two thinning zones overlap the thinner wins", "[WallBand]")
-{
-    // From 4 walls, a wide zone of 2 with a ramp of 2 * 10 * 0.45 = 9 mm, and a narrow zone of 1
-    // with a ramp of 3 * 2 * 0.45 = 2.7 mm, centered 10 mm off the first.
-    const double wide_radius = 14., narrow_radius = 5., narrow_offset = 10., base = 4 * W;
-    const auto   field = build_on(make_plate(), { ramp_zone(plate_cylinder(wide_radius), 4, 2, 10.),
-                                                  ramp_zone(plate_cylinder(narrow_radius, narrow_offset), 4, 1, 2.) });
-    REQUIRE(field);
-
-    CHECK_THAT(field->min_thickness(), WithinAbs(W, 1e-12));
-    // Inside both zones, and inside the narrow one 0.5 mm outside the wide one.
-    CHECK_THAT(field->thickness(plate_point(narrow_offset, 0.), 0., base), WithinAbs(W, 1e-9));
-    CHECK_THAT(field->thickness(plate_point(wide_radius + 0.5, 0.), 0., base), WithinAbs(W, 1e-9));
-    // Inside the wide zone, half way up the narrow zone's ramp, where it is thicker than the wide zone.
-    CHECK_THAT(field->thickness(plate_point(narrow_offset - narrow_radius - 1.35, 0.), 0., base), WithinAbs(2 * W, 1e-9));
-    // A sixth of the way up the narrow zone's ramp it is thinner than the wide zone's 2 walls.
-    CHECK_THAT(field->thickness(plate_point(narrow_offset - narrow_radius - 0.45, 0.), 0., base), WithinAbs(1.5 * W, 0.03));
-    // Inside the wide zone only.
-    CHECK_THAT(field->thickness(plate_point(8., 180.), 0., base), WithinAbs(2 * W, 1e-9));
 }
 
 TEST_CASE("Pieces of one modifier on parts with different wall counts each ramp to their own part's count", "[WallBand]")
@@ -509,8 +501,6 @@ TEST_CASE("Pieces of one modifier on parts with different wall counts each ramp 
     const indexed_triangle_set modifier = cylinder_at(center_x, 20., radius, - 3., 7.);
     const auto field = WallThicknessField::build({ first, second }, { ramp_zone(modifier, 2, 5, 10., 0), ramp_zone(modifier, 3, 5, 10., 1) }, test_params());
     REQUIRE(field);
-    REQUIRE_THAT(field->ramp_length(0), WithinAbs(13.5, 1e-9));
-    REQUIRE_THAT(field->ramp_length(1), WithinAbs(9., 1e-9));
 
     const double default_base = 9.;
     auto on_first  = [&](double distance) { return Vec3d(center_x - radius - distance, 20., 4.); };
@@ -525,8 +515,11 @@ TEST_CASE("Pieces of one modifier on parts with different wall counts each ramp 
         CHECK_THAT(b.base, WithinAbs(3 * W, 1e-12));
     }
     // Beyond each ramp no zone reaches, and the caller's default applies.
-    CHECK_THAT(field->thickness(on_first(15.), 0., default_base), WithinAbs(default_base, 1e-12));
-    CHECK_THAT(field->thickness(on_second(10.5), 0., default_base), WithinAbs(default_base, 1e-12));
+    CHECK_THAT(thickness_at(*field, on_first(15.), 0., default_base), WithinAbs(default_base, 1e-12));
+    CHECK_THAT(thickness_at(*field, on_second(10.5), 0., default_base), WithinAbs(default_base, 1e-12));
+    // Nor does a zone that a negative shift pulls back to the end of its ramp, past the distance it saturates at.
+    CHECK_THAT(thickness_at(*field, on_first(15.), - 0.25, default_base), WithinAbs(default_base, 1e-12));
+    CHECK_THAT(thickness_at(*field, on_second(10.5), - 0.25, default_base), WithinAbs(default_base, 1e-12));
 }
 
 TEST_CASE("A part wholly inside the modifier is reinforced everywhere", "[WallBand]")
@@ -534,9 +527,9 @@ TEST_CASE("A part wholly inside the modifier is reinforced everywhere", "[WallBa
     const auto field = build_on(its_make_cube(10., 10., 10.), { ramp_zone(box_between(Vec3d(- 5., - 5., - 5.), Vec3d(15., 15., 15.)), 2, 4, 10.) });
     REQUIRE(field);
 
-    CHECK_THAT(field->thickness(Vec3d(5., 5., 10.), 0., 2 * W), WithinAbs(4 * W, 1e-9));
-    CHECK_THAT(field->thickness(Vec3d(0., 3., 2.), 0., 2 * W), WithinAbs(4 * W, 1e-9));
-    CHECK_THAT(field->thickness(Vec3d(10., 10., 0.), 0., 2 * W), WithinAbs(4 * W, 1e-9));
+    CHECK_THAT(thickness_at(*field, Vec3d(5., 5., 10.), 0., 2 * W), WithinAbs(4 * W, 1e-9));
+    CHECK_THAT(thickness_at(*field, Vec3d(0., 3., 2.), 0., 2 * W), WithinAbs(4 * W, 1e-9));
+    CHECK_THAT(thickness_at(*field, Vec3d(10., 10., 0.), 0., 2 * W), WithinAbs(4 * W, 1e-9));
 }
 
 TEST_CASE("A face the modifier shares with the part from inside belongs to the zone", "[WallBand]")
@@ -546,28 +539,29 @@ TEST_CASE("A face the modifier shares with the part from inside belongs to the z
     const indexed_triangle_set flush = cylinder_at(PLATE_CENTER.x(), PLATE_CENTER.y(), radius, 0., PLATE_HEIGHT);
     const auto                 field = build_on(make_plate(), { ramp_zone(flush, 2, 4, 10.) });
     REQUIRE(field);
+    const SurfaceZoneDistance  distance = zone_distance(make_plate(), ramp_zone(flush, 2, 4, 10.));
 
     for (double z : { 0., PLATE_HEIGHT })
         for (double angle : { 20., 110., 260. }) {
             CAPTURE(z, angle);
             // Inside the zone the distance is negative, so a shift towards the zone keeps all its walls.
-            CHECK(field->signed_distance(0, plate_point(radius - 3., angle, z)) < - 1.);
-            CHECK_THAT(field->thickness(plate_point(0., angle, z), 0., 2 * W), WithinAbs(4 * W, 1e-9));
-            CHECK_THAT(field->thickness(plate_point(radius - 3., angle, z), 0.25, 2 * W), WithinAbs(4 * W, 1e-9));
-            CHECK_THAT(field->signed_distance(0, plate_point(radius - 0.5, angle, z)), IsDistance(- 0.5));
-            CHECK_THAT(field->signed_distance(0, plate_point(radius + 3., angle, z)), IsDistance(3.));
-            CHECK_THAT(field->thickness(plate_point(radius + 12., angle, z), 0., 2 * W), WithinAbs(2 * W, 1e-9));
+            CHECK(distance.signed_distance(plate_point(radius - 3., angle, z)) < - 1.);
+            CHECK_THAT(thickness_at(*field, plate_point(0., angle, z), 0., 2 * W), WithinAbs(4 * W, 1e-9));
+            CHECK_THAT(thickness_at(*field, plate_point(radius - 3., angle, z), 0.25, 2 * W), WithinAbs(4 * W, 1e-9));
+            CHECK_THAT(distance.signed_distance(plate_point(radius - 0.5, angle, z)), IsDistance(- 0.5));
+            CHECK_THAT(distance.signed_distance(plate_point(radius + 3., angle, z)), IsDistance(3.));
+            CHECK_THAT(thickness_at(*field, plate_point(radius + 12., angle, z), 0., 2 * W), WithinAbs(2 * W, 1e-9));
         }
     // The shared faces are meshed finely only near the zone's boundary: no more triangles than for
     // a cylinder through the plate, give or take.
-    const auto through = build_on(make_plate(), { ramp_zone(plate_cylinder(radius), 2, 4, 10.) });
-    REQUIRE(through);
-    CHECK(field->triangle_count() < 3 * through->triangle_count() / 2);
+    const SurfaceZoneDistance through = zone_distance(make_plate(), ramp_zone(plate_cylinder(radius), 2, 4, 10.));
+    REQUIRE(through.active());
+    CHECK(distance.triangle_count() < 3 * through.triangle_count() / 2);
 
     // A flush zone without walls keeps none with the shift either.
     const auto empty = build_on(make_plate(), { ramp_zone(flush, 2, 0, 10.) });
     REQUIRE(empty);
-    CHECK_THAT(empty->thickness(plate_point(radius - 3., 45.), 0.25, 2 * W), WithinAbs(0., 1e-9));
+    CHECK_THAT(thickness_at(*empty, plate_point(radius - 3., 45.), 0.25, 2 * W), WithinAbs(0., 1e-9));
 }
 
 TEST_CASE("Thickness is continuous onto a second shell the zone does not reach", "[WallBand]")
@@ -579,9 +573,9 @@ TEST_CASE("Thickness is continuous onto a second shell the zone does not reach",
     const auto field = build_on(part, { ramp_zone(cylinder_at(8., 10., 4., - 3., 7.), 2, 4, 20.) });
     REQUIRE(field);
 
-    double previous = field->thickness(Vec3d(12.5, 10., 4.), 0., 2 * W);
+    double previous = thickness_at(*field, Vec3d(12.5, 10., 4.), 0., 2 * W);
     for (double x = 12.75; x <= 35.; x += 0.25) {
-        const double thickness = field->thickness(Vec3d(x, 10., 4.), 0., 2 * W);
+        const double thickness = thickness_at(*field, Vec3d(x, 10., 4.), 0., 2 * W);
         CAPTURE(x, previous, thickness);
         // The ramp drops 2 * 0.45 / 18 = 0.025 mm of thickness per 0.25 mm.
         CHECK(std::abs(thickness - previous) < 0.06);
@@ -598,11 +592,11 @@ TEST_CASE("A point further off the surface than the tolerance is out of the zone
     for (double side : { 1., - 1. }) {
         CAPTURE(side);
         const double z_face = side > 0. ? PLATE_HEIGHT : 0.;
-        CHECK_THAT(field->thickness(plate_point(3., 30., z_face + side * (tolerance - 0.05)), 0., 2 * W), WithinAbs(4 * W, 1e-9));
-        CHECK_THAT(field->thickness(plate_point(3., 30., z_face + side * (tolerance + 0.05)), 0., 2 * W), WithinAbs(2 * W, 1e-12));
+        CHECK_THAT(thickness_at(*field, plate_point(3., 30., z_face + side * (tolerance - 0.05)), 0., 2 * W), WithinAbs(4 * W, 1e-9));
+        CHECK_THAT(thickness_at(*field, plate_point(3., 30., z_face + side * (tolerance + 0.05)), 0., 2 * W), WithinAbs(2 * W, 1e-12));
     }
     // Contours are looked up just outside: inside the plate's material, between its faces, too.
-    CHECK_THAT(field->thickness(plate_point(3., 30., PLATE_HEIGHT - 0.3), 0., 2 * W), WithinAbs(4 * W, 1e-9));
+    CHECK_THAT(thickness_at(*field, plate_point(3., 30., PLATE_HEIGHT - 0.3), 0., 2 * W), WithinAbs(4 * W, 1e-9));
 }
 
 TEST_CASE("A contour of a thin wall is looked up on the face it comes from", "[WallBand]")
@@ -617,7 +611,7 @@ TEST_CASE("A contour of a thin wall is looked up on the face it comes from", "[W
     // A contour point of the face y = 0.6, moved 0.32 mm into the material by compensation, is
     // closer to the face y = 0.
     const Vec2d point(2., 0.28), outward(0., 1.);
-    REQUIRE_THAT(field->thickness(Vec3d(point.x(), point.y(), 5.), 0., 2 * W), WithinAbs(4 * W, 1e-9));
+    REQUIRE_THAT(thickness_at(*field, Vec3d(point.x(), point.y(), 5.), 0., 2 * W), WithinAbs(4 * W, 1e-9));
     const std::vector<WallThickness> contour = field->at_contour({ point, Vec2d(2., 0.32) }, { outward, Vec2d(0., 2.) }, 5., 0., 2 * W);
     REQUIRE(contour.size() == 2);
     CHECK_THAT(contour[0].thickness, WithinAbs(2 * W, 1e-12));
@@ -666,9 +660,14 @@ TEST_CASE("A part of long slivers is remeshed into a bounded number of triangles
 {
     // The coupon's faces are fans of slivers up to 190 mm long. Subdividing them would make millions
     // of triangles; remeshed, the two zones of 9 mm long ramps take about 100 thousand.
-    const auto field = build_on(make_coupon(), coupon_zones(5.));
-    REQUIRE(field);
-    CHECK(field->triangle_count() < 400000);
+    const indexed_triangle_set coupon    = make_coupon();
+    size_t                     triangles = 0;
+    for (const WallRampZone &zone : coupon_zones(5.)) {
+        const SurfaceZoneDistance distance = zone_distance(coupon, zone);
+        REQUIRE(distance.active());
+        triangles += distance.triangle_count();
+    }
+    CHECK(triangles < 400000);
 }
 
 TEST_CASE("An open or degenerate part does not stop the build", "[WallBand]")
@@ -687,68 +686,9 @@ TEST_CASE("An open or degenerate part does not stop the build", "[WallBand]")
     std::shared_ptr<const WallThicknessField> field;
     CHECK_NOTHROW(field = build_on(part, { ramp_zone(box_between(Vec3d(10., - 5., - 5.), Vec3d(45., 25., 10.)), 2, 4, 10.) }));
     if (field) {
-        const double thickness = field->thickness(Vec3d(5., 0., 2.), 0., 2 * W);
+        const double thickness = thickness_at(*field, Vec3d(5., 0., 2.), 0., 2 * W);
         CHECK(std::isfinite(thickness));
         CHECK(thickness >= 2 * W);
         CHECK(thickness <= 4 * W);
-    }
-}
-
-// Hidden: it measures rather than tests, and its times depend on the machine. Run it with
-// "[WallBandTiming]" to print how long the field of the plan's test coupon takes to build at the
-// three taper ratios of the test groups, and how far its distances on the top face are from the
-// exact ones. Within a few mm of the strap's long edges the heat method smooths the distance by a
-// few percent (see the field's documentation of accuracy); the 2% bound is checked on the plate and
-// the L bracket above.
-TEST_CASE("The thickness field of the test coupon is timed and measured", "[.][WallBand][WallBandTiming]")
-{
-    const indexed_triangle_set coupon = make_coupon();
-    REQUIRE_THAT(its_volume(coupon), WithinRel((190. * 35. - 2. * PI * 3.25 * 3.25) * 4., 1e-2));
-
-    const double zone_radius = 20., hole_x = 15., center_y = 17.5;
-    for (double taper_ratio : { 5., 10., 20. }) {
-        double                                    best_ms = 1e9;
-        std::shared_ptr<const WallThicknessField> field;
-        for (int run = 0; run < 3; ++ run) {
-            const auto start = std::chrono::steady_clock::now();
-            field = build_on(coupon, coupon_zones(taper_ratio));
-            best_ms = std::min(best_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
-        }
-        REQUIRE(field);
-
-        // On the top face towards the shank the distance is that to the zone's circle.
-        const double ramp_length = field->ramp_length(0);
-        // Error over the tolerance of the tests above: 2% of the distance, at least DISTANCE_FLOOR.
-        double max_relative = 0., max_absolute = 0., max_over_tolerance = 0., worst_distance = 0.;
-        Vec3d  worst        = Vec3d::Zero();
-        size_t queries      = 0;
-        const auto start = std::chrono::steady_clock::now();
-        for (int a = - 50; a <= 50; a += 2)
-            for (int i = 1; i <= 100; ++ i) {
-                const double distance = ramp_length * i / 100.;
-                const double angle    = a * PI / 180.;
-                const Vec3d  point(hole_x + (zone_radius + distance) * std::cos(angle), center_y + (zone_radius + distance) * std::sin(angle), 4.);
-                if (point.y() < 0. || point.y() > 35.)
-                    continue;
-                const double error = std::abs(field->signed_distance(0, point) - distance);
-                max_absolute       = std::max(max_absolute, error);
-                max_relative       = std::max(max_relative, error / distance);
-                const double over  = error / std::max(DISTANCE_FLOOR, DISTANCE_TOLERANCE * distance);
-                if (over > max_over_tolerance) {
-                    max_over_tolerance = over;
-                    worst              = point;
-                    worst_distance     = distance;
-                }
-                ++ queries;
-            }
-        const double query_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / double(queries);
-
-        std::ostringstream report;
-        report << "taper ratio " << taper_ratio << ": build " << best_ms << " ms, " << field->triangle_count() << " triangles, max error "
-               << max_absolute << " mm, " << 100. * max_relative << "%, " << max_over_tolerance << " of the tolerance (at " << worst.x() << ", "
-               << worst.y() << ": " << field->signed_distance(0, worst) << " for " << worst_distance << "), " << query_us << " us per query";
-        // Printed directly, as Catch2 would wrap it.
-        std::cout << report.str() << std::endl;
-        CHECK(queries > 0);
     }
 }

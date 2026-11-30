@@ -14,16 +14,18 @@
 #include "Model.hpp"
 #include "PerimeterGenerator.hpp"
 #include "Point.hpp"
+#include "Polygon.hpp"
 #include "Print.hpp"
 #include "PrintConfig.hpp"
 #include "Surface.hpp"
-#include "WallBandShape.hpp"
+#include "SurfaceZoneDistance.hpp"
 #include "WallThicknessField.hpp"
 #include "libslic3r.h"
 
 #include <admesh/stl.h>
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <iterator>
@@ -36,6 +38,81 @@
 
 namespace Slic3r {
 
+// Unit normals at the vertices of a closed polygon, pointing to the right of its direction: out of
+// the material for a CCW contour and for a CW hole. At a vertex, the mean of the two edge normals.
+static std::vector<Vec2d> vertex_normals(const Points &pts)
+{
+    auto edge_normal = [&pts](size_t i) -> Vec2d {
+        const Vec2d v = (pts[(i + 1) % pts.size()] - pts[i]).cast<double>();
+        const double l = v.norm();
+        return l > 0. ? Vec2d(v.y() / l, - v.x() / l) : Vec2d(Vec2d::Zero());
+    };
+    std::vector<Vec2d> out;
+    out.reserve(pts.size());
+    Vec2d prev = edge_normal(pts.size() - 1);
+    for (size_t i = 0; i < pts.size(); ++ i) {
+        const Vec2d next = edge_normal(i);
+        const Vec2d n    = prev + next;
+        const double l   = n.norm();
+        out.emplace_back(l > 0. ? Vec2d(n / l) : next);
+        prev = next;
+    }
+    return out;
+}
+
+std::optional<WallBand> build_wall_band(const ExPolygon &island, const WallThicknessSampler &thickness, const WallBandParams &params)
+{
+    const double spacing = std::max<double>(scale_(params.sample_spacing), SCALED_EPSILON);
+
+    // Simplifying drops vertices too close for the offset. It rarely splits or drops an island; then
+    // take the island as it is.
+    ExPolygons simplified = island.simplify(SCALED_EPSILON);
+    ExPolygon  resampled  = simplified.size() == 1 ? std::move(simplified.front()) : island;
+
+    // One delta per vertex of the contour and of each hole, negative to offset into the material.
+    std::vector<std::vector<float>> deltas;
+    deltas.reserve(resampled.holes.size() + 1);
+    bool all_base = true;
+    for (size_t idx = 0; idx <= resampled.holes.size(); ++ idx) {
+        Polygon &poly = idx == 0 ? resampled.contour : resampled.holes[idx - 1];
+        poly.points   = resample_polygon(poly.points, spacing);
+        if (poly.points.size() < 3)
+            return std::nullopt;
+        const std::vector<WallThicknessSample> samples = thickness(poly.points, vertex_normals(poly.points));
+        assert(samples.size() == poly.points.size());
+        if (samples.size() != poly.points.size())
+            return std::nullopt;
+        std::vector<float> &ds = deltas.emplace_back();
+        ds.reserve(samples.size());
+        for (const WallThicknessSample &sample : samples) {
+            double t = std::max(0., sample.thickness);
+            if (std::abs(t - sample.base) > params.thickness_tolerance)
+                all_base = false;
+            // Too thin to print: no walls here, so the band ends where a ramp to no walls gets this thin.
+            if (t < params.min_band_width)
+                t = 0.;
+            ds.emplace_back(- float(scale_(t)));
+        }
+    }
+
+    // Base thickness everywhere: the stock walls are the right answer.
+    if (all_base)
+        return std::nullopt;
+
+    // Where the island is narrower than 2t the offset vanishes, so the band takes the whole island
+    // there. Where t = 0 the offset runs along the resampled contour, so the band below is empty there.
+    WallBand out;
+    out.inner = variable_offset_inner_ex(resampled, deltas);
+    // Pieces of inner region too small to fill go to the band.
+    const double min_area = std::max<double>(sqr(scale_(params.min_band_width)), sqr(double(SCALED_EPSILON)));
+    out.inner.erase(std::remove_if(out.inner.begin(), out.inner.end(), [min_area](const ExPolygon &expoly) { return expoly.area() < min_area; }),
+                    out.inner.end());
+    // The band's outer edge is the resampled contour the offset was built from, so no sliver is left
+    // between the two where t = 0.
+    out.band = diff_ex(resampled, to_polygons(out.inner));
+    return out;
+}
+
 float wall_band_transition_angle(float configured_angle, double min_taper_ratio)
 {
     // The raised angle, and the distribution count of 1 set along with it, apply to all of the island's walls, not
@@ -46,10 +123,6 @@ float wall_band_transition_angle(float configured_angle, double min_taper_ratio)
 
 std::shared_ptr<const WallThicknessField> build_wall_thickness_field(const PrintObject &object, std::vector<const ModelVolume*> *inconsistent_modifiers)
 {
-    const PrintObjectRegions *regions = object.shared_regions();
-    if (regions == nullptr)
-        return nullptr;
-
     // One zone per modifier and part. A modifier nested in another one has a region over the part and one over
     // the outer modifier's region; the latter comes later and wins, so its base is the outer modifier's walls.
     // The zone spans the object's whole height, so the modifier gets one only if its Ramp settings are the same in
@@ -61,36 +134,32 @@ std::shared_ptr<const WallThicknessField> build_wall_thickness_field(const Print
         size_t       incompatible = 0;
         bool         consistent   = true;
     };
-    std::map<std::pair<const ModelVolume*, const ModelVolume*>, Candidate> candidates;
-    std::vector<const ModelVolume*>                                         parts;
-    const PrintRegion                                                      *first_part_region = nullptr;
-    for (const PrintObjectRegions::LayerRangeRegions &layer_range : regions->layer_ranges) {
+    std::map<ModifierOnPart, Candidate> candidates;
+    std::vector<const ModelVolume*>     parts;
+    const PrintRegion                  *first_part_region = nullptr;
+    for (const std::vector<RampModifier> &range : ramp_modifiers(object)) {
         // What the range gives each modifier and part: its zone, or none if no region of it shares walls.
-        std::map<std::pair<const ModelVolume*, const ModelVolume*>, std::optional<WallRampZone>> in_range;
-        for (const PrintObjectRegions::VolumeRegion &volume_region : layer_range.volume_regions) {
-            if (volume_region.parent < 0 || volume_region.region == nullptr || volume_region.region->wall_ramp_base_loops() < 0)
+        std::map<ModifierOnPart, std::optional<WallRampZone>> in_range;
+        for (const RampModifier &ramp : range) {
+            const PrintRegion &modifier = *ramp.region;
+            const PrintRegion &parent   = *ramp.parent;
+            if (modifier.wall_ramp_base_loops() < 0)
                 continue;
-            const PrintRegion &modifier = *volume_region.region;
-            const PrintRegion &parent   = *layer_range.volume_regions[volume_region.parent].region;
-            int root = volume_region.parent;
-            while (layer_range.volume_regions[root].parent >= 0)
-                root = layer_range.volume_regions[root].parent;
-            const ModelVolume *part  = layer_range.volume_regions[root].model_volume;
-            auto              &entry = in_range[{ volume_region.model_volume, part }];
+            auto &entry = in_range[{ ramp.volume, ramp.part }];
             // Only a modifier whose region shares the walls of its parent's, see PrintObject::make_perimeters().
             if (! modifier.has_wall_ramp() || modifier.config().wall_loops == parent.config().wall_loops ||
                 modifier.gradient_volume_id() != parent.gradient_volume_id() || ! Layer::is_perimeter_compatible(*object.print(), modifier, parent))
                 continue;
             if (first_part_region == nullptr)
-                first_part_region = layer_range.volume_regions[root].region;
-            auto it_part = std::find(parts.begin(), parts.end(), part);
+                first_part_region = ramp.part_region;
+            auto it_part = std::find(parts.begin(), parts.end(), ramp.part);
             WallRampZone zone;
             zone.part            = size_t(it_part - parts.begin());
             zone.base_wall_loops = modifier.wall_ramp_base_loops();
             zone.wall_loops      = modifier.config().wall_loops.value;
             zone.taper_ratio     = modifier.config().wall_ramp_taper_ratio.value;
             if (it_part == parts.end())
-                parts.emplace_back(part);
+                parts.emplace_back(ramp.part);
             entry = std::move(zone);
         }
         for (auto &[key, zone] : in_range) {
@@ -106,7 +175,7 @@ std::shared_ptr<const WallThicknessField> build_wall_thickness_field(const Print
             ++ candidate.compatible;
         }
     }
-    std::map<std::pair<const ModelVolume*, const ModelVolume*>, WallRampZone> zones;
+    std::map<ModifierOnPart, WallRampZone> zones;
     for (auto &[volumes, candidate] : candidates) {
         if (candidate.compatible == 0)
             continue;
@@ -120,37 +189,27 @@ std::shared_ptr<const WallThicknessField> build_wall_thickness_field(const Print
     if (zones.empty())
         return nullptr;
 
-    // The meshes in the frame the layers were sliced in, see PrintObjectSlice.cpp.
-    const Transform3d trafo = object.trafo_sliced();
-    auto sliced_mesh = [&trafo](const ModelVolume &volume) {
-        indexed_triangle_set its = volume.mesh().its;
-        its_transform(its, trafo * volume.get_matrix(), true);
-        return its;
-    };
     std::vector<indexed_triangle_set> part_meshes;
     part_meshes.reserve(parts.size());
     for (const ModelVolume *part : parts)
-        part_meshes.emplace_back(sliced_mesh(*part));
+        part_meshes.emplace_back(sliced_volume_mesh(object, *part));
     std::vector<WallRampZone> zone_list;
     zone_list.reserve(zones.size());
     for (auto &[volumes, zone] : zones) {
-        zone.mesh = sliced_mesh(*volumes.first);
+        zone.mesh = sliced_volume_mesh(object, *volumes.first);
         zone_list.emplace_back(std::move(zone));
     }
 
     const PrintObjectConfig &config = object.config();
-    double max_layer_height = 0.;
-    for (const Layer *layer : object.layers())
-        max_layer_height = std::max(max_layer_height, layer->height);
     WallThicknessFieldParams params;
     // The thicknesses are multiples of the spacing of the inner walls, as Arachne lays them.
     params.bead_width = first_part_region->flow(object, frPerimeter, config.layer_height.value).spacing();
     // A contour lies off its part's surface by the largest of: elephant foot compensation and XY compensation,
     // which move it in or out, and half a layer, the slice plane's distance from the layer's top or bottom on
     // a slope. at_contour() looks it up another contour_offset_fraction * w outside on top of that.
-    params.surface_tolerance = params.contour_offset_fraction * params.bead_width +
+    params.surface_tolerance = WallThicknessField::contour_offset_fraction * params.bead_width +
         std::max({ config.elefant_foot_compensation.value, std::abs(config.xy_contour_compensation.value),
-                   std::abs(config.xy_hole_compensation.value), 0.5 * max_layer_height });
+                   std::abs(config.xy_hole_compensation.value), 0.5 * object_max_layer_height(object) });
     return WallThicknessField::build(part_meshes, zone_list, params);
 }
 

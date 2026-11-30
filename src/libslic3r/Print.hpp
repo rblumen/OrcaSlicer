@@ -20,7 +20,6 @@
 #include "Point.hpp"
 #include "PrintConfig.hpp"
 #include "Slicing.hpp"
-#include "ShellDepthField.hpp"
 #include "TriangleMesh.hpp"
 #include "TriangleMeshSlicer.hpp"
 #include "GCode/ToolOrdering.hpp"
@@ -166,6 +165,10 @@ private:
         { return std::tie(wall_base, wall_root, top_base_layers, top_base_thickness, bottom_base_layers, bottom_base_thickness); }
 };
 
+enum class ShellSide;
+struct LayerShellLevels;
+struct ShellRampProfile;
+
 // Orca: The shell counts a region's shells are built with where no Shell Ramp zone decides, see PrintRegion::shell_default_counts().
 struct ShellCounts
 {
@@ -181,6 +184,10 @@ inline bool wall_ramp_active(const PrintConfig &print_config, const PrintObjectC
 {
     return object_config.wall_generator.value == PerimeterGeneratorType::Arachne && ! print_config.spiral_mode.value;
 }
+
+// Orca: whether the volume is a modifier that sets the count transition opt_key to Ramp itself. A transition inherited
+// from the process, the object, a layer range or an enclosing modifier does not count.
+bool is_ramp_modifier(const ModelVolume &volume, const char *opt_key);
 
 // Orca: whether the Ramp shell count transitions are active. Spiral vase mode prints no top shells and a fixed bottom,
 // so a modifier set to Ramp is keyed to the shell counts of its parent only when this holds. Both wall generators work.
@@ -220,35 +227,17 @@ public:
     // Orca: The wall count of the walls this region shares. Regions share walls only when these agree, which for
     // regions without a ramp is the plain equality of their wall counts.
     int                         wall_group_loops() const throw() { return this->has_wall_ramp() ? m_ramp_key.wall_root : m_config.wall_loops.value; }
-    // Orca: Whether the top (bottom) shell of this modifier region ramps from the shell of the region it modifies, at the
-    // nominal layer height. A taper ratio of 0, or a shell as deep as the one it modifies, keeps the hard step: the
+    // Orca: Whether the shell on the given side of this modifier region ramps from the shell of the region it modifies, at
+    // the nominal layer height. A taper ratio of 0, or a shell as deep as the one it modifies, keeps the hard step: the
     // region builds its own shell. See ShellRampProfile::active().
-    bool                        has_top_shell_ramp(double layer_height) const throw() {
-        return m_ramp_key.top_base_layers >= 0 && m_config.top_shell_ramp_taper_ratio.value > 0. &&
-            std::abs(shell_depth(m_config.top_shell_layers.value, m_config.top_shell_thickness.value, layer_height) -
-                     shell_depth(m_ramp_key.top_base_layers, m_ramp_key.top_base_thickness, layer_height)) > EPSILON;
-    }
-    bool                        has_bottom_shell_ramp(double layer_height) const throw() {
-        return m_ramp_key.bottom_base_layers >= 0 && m_config.bottom_shell_ramp_taper_ratio.value > 0. &&
-            std::abs(shell_depth(m_config.bottom_shell_layers.value, m_config.bottom_shell_thickness.value, layer_height) -
-                     shell_depth(m_ramp_key.bottom_base_layers, m_ramp_key.bottom_base_thickness, layer_height)) > EPSILON;
-    }
+    bool                        has_shell_ramp(ShellSide side, double layer_height) const;
+    // Orca: How the shell on the given side ramps from the shell of the region the modifier modifies, its base, to the
+    // region's own; the base is -1 layers if the shell is not on the Ramp.
+    ShellRampProfile            shell_ramp_profile(ShellSide side, double layer_height) const;
     // Orca: The shell counts this region's shells are built with where no Shell Ramp zone decides: for a shell on the
     // Ramp, those of the region the modifier modifies, so that its depth only changes where the ramp says so; otherwise
     // the region's own.
-    ShellCounts                 shell_default_counts(double layer_height) const throw() {
-        ShellCounts counts { m_config.top_shell_layers.value, m_config.top_shell_thickness.value,
-                             m_config.bottom_shell_layers.value, m_config.bottom_shell_thickness.value };
-        if (this->has_top_shell_ramp(layer_height)) {
-            counts.top_layers    = m_ramp_key.top_base_layers;
-            counts.top_thickness = m_ramp_key.top_base_thickness;
-        }
-        if (this->has_bottom_shell_ramp(layer_height)) {
-            counts.bottom_layers    = m_ramp_key.bottom_base_layers;
-            counts.bottom_thickness = m_ramp_key.bottom_base_thickness;
-        }
-        return counts;
-    }
+    ShellCounts                 shell_default_counts(double layer_height) const;
 	// 1-based extruder identifier for this region and role.
 	unsigned int 				extruder(FlowRole role) const;
     Flow                        flow(const PrintObject &object, FlowRole role, double layer_height, bool first_layer = false) const;

@@ -48,6 +48,7 @@
 #include <admesh/stl.h>
 
 #include "Point.hpp"
+#include "SurfaceZoneDistance.hpp"
 
 namespace Slic3r {
 
@@ -73,25 +74,11 @@ struct WallThicknessFieldParams
 {
     // w, the nominal bead width in mm.
     double bead_width { 0.45 };
-    // Largest |shift_fraction| that a query is asked for. Distances are resolved from this far
-    // inside a zone's boundary, in units of rho * w, to this far past the end of its ramp.
-    double max_shift_fraction { 0.25 };
-    // Longest mesh edge at a zone's boundary, in bead widths.
-    double max_edge_fraction { 0.5 };
-    // Longest mesh edge where the distance is solved, in bead widths.
-    double coarse_edge_fraction { 1. };
-    // Growth of the edge length away from a zone's boundary, mm per mm, from max_edge_fraction
-    // up to coarse_edge_fraction bead widths.
-    double edge_growth { 0.1 };
     // How far in mm a query point may lie off a part's surface and still be on it. A contour lies
     // off the surface by the slicing itself (up to half a layer on a slope), elephant foot and XY
     // compensation, and at_contour() moves it out by contour_offset_fraction * w on top. A point
     // further off is out of every zone of that part, and gets the caller's default.
     double surface_tolerance { 0.5 };
-    // at_contour() looks the field up this many bead widths outside the contour, along its normal,
-    // so that on a wall thinner than the offsets above the face the contour came from is found,
-    // not the face behind it.
-    double contour_offset_fraction { 0.5 };
 };
 
 // Wall thickness at a point, and the base it is compared with, in mm.
@@ -111,29 +98,26 @@ struct WallThickness
 class WallThicknessField
 {
 public:
+    // Largest |shift_fraction| that a query is asked for. Distances are resolved from this far
+    // inside a zone's boundary, in units of rho * w, to this far past the end of its ramp.
+    static constexpr double max_shift_fraction      = 0.25;
+    // Longest mesh edge at a zone's boundary, in bead widths.
+    static constexpr double max_edge_fraction       = 0.5;
+    // Longest mesh edge where the distance is solved, in bead widths.
+    static constexpr double coarse_edge_fraction    = 1.;
+    // Growth of the edge length away from a zone's boundary, mm per mm, from max_edge_fraction
+    // up to coarse_edge_fraction bead widths.
+    static constexpr double edge_growth             = 0.1;
+    // at_contour() looks the field up this many bead widths outside the contour, along its normal,
+    // so that on a wall thinner than the offsets above the face the contour came from is found,
+    // not the face behind it.
+    static constexpr double contour_offset_fraction = 0.5;
+
     // Returns nullptr if no zone changes the wall count anywhere on the surface of its part: there
     // is no zone, a zone's wall count equals its base count or its taper ratio is not positive, or
     // its modifier does not reach the surface (it lies wholly inside or outside the part).
     static std::shared_ptr<const WallThicknessField> build(const std::vector<indexed_triangle_set> &parts, const std::vector<WallRampZone> &zones,
                                                            const WallThicknessFieldParams &params);
-
-    ~WallThicknessField();
-    WallThicknessField(const WallThicknessField &)            = delete;
-    WallThicknessField &operator=(const WallThicknessField &) = delete;
-
-    // Number of zones passed to build(). Zone indices below are indices into that vector.
-    size_t zone_count() const;
-    // Whether the zone changes the wall count anywhere on the surface.
-    bool   zone_active(size_t zone) const;
-    // L_r of the zone in mm.
-    double ramp_length(size_t zone) const;
-
-    // Signed geodesic distance in mm from the zone's boundary to the nearest point of its part's
-    // surface to p: negative inside the zone, zero on its boundary. Resolved only where the
-    // thickness depends on it, so it saturates at -max_shift_fraction * rho * w inside the zone and
-    // at L_r + max_shift_fraction * rho * w outside, which is also what a point further than
-    // surface_tolerance off the part gets. Infinite for an inactive zone.
-    double signed_distance(size_t zone, const Vec3d &p) const;
 
     // Wall thickness and base at the surface point nearest to p, combined over the zones as the top
     // of the file describes; default_base where no zone or ramp reaches. shift_fraction slides each
@@ -141,7 +125,6 @@ public:
     // value moves the ramp towards the zone (the brick bond passes +1/4 and -1/4 on alternate
     // layers). It is clamped to max_shift_fraction.
     WallThickness at(const Vec3d &p, double shift_fraction, double default_base) const;
-    double        thickness(const Vec3d &p, double shift_fraction, double default_base) const { return this->at(p, shift_fraction, default_base).thickness; }
 
     // at() for each point of a contour of the slice at slice_z, looked up contour_offset_fraction *
     // w outside it along its outward normal (any length; a zero normal looks up the point itself).
@@ -152,16 +135,13 @@ public:
     // caller's default, and a layer or contour within it can be skipped.
     bool may_affect(const BoundingBoxf3 &box) const;
 
-    // Bounds of the thickness over the active zones and their ramps, min(N0, N1) * w and
-    // max(N0, N1) * w. The caller's default applies elsewhere.
-    double min_thickness() const;
+    // The largest thickness over the active zones and their ramps, max(N0, N1) * w. The caller's
+    // default applies elsewhere.
     double max_thickness() const;
     // w, the bead width the thicknesses are multiples of, in mm.
-    double bead_width() const;
+    double bead_width() const { return m_params.bead_width; }
     // The smallest taper ratio rho of the active zones, which gives the steepest ramp.
     double min_taper_ratio() const;
-    // Triangles of the remeshed surfaces of all zones, for diagnostics.
-    size_t triangle_count() const;
 
     // Bits of the reasons islands within reach of a zone took the stock walls instead of a band, see WallBandSkip in
     // WallBand.hpp. The one thing queries may write, so that the layers, generated in parallel, can report it.
@@ -169,10 +149,22 @@ public:
     unsigned skipped() const { return m_skipped.load(std::memory_order_relaxed); }
 
 private:
-    struct Impl;
-    explicit WallThicknessField(std::unique_ptr<const Impl> impl);
+    // The thickness field of one modifier: the wall counts and ramp of its zone, and the distance from
+    // the zone's boundary.
+    struct ZoneField
+    {
+        int                 base_wall_loops { 0 };
+        int                 wall_loops { 0 };
+        double              taper_ratio { 0. };
+        SurfaceZoneDistance distance;
 
-    std::unique_ptr<const Impl> m_impl;
+        bool active() const { return distance.active(); }
+    };
+
+    WallThicknessField() = default;
+
+    WallThicknessFieldParams      m_params;
+    std::vector<ZoneField>        m_zones;
     mutable std::atomic<unsigned> m_skipped { 0 };
 };
 

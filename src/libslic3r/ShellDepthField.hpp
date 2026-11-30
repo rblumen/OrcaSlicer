@@ -56,11 +56,12 @@
 #include "BoundingBox.hpp"
 #include "Point.hpp"
 #include "Polygon.hpp"
+#include "SurfaceZoneDistance.hpp"
 
 namespace Slic3r {
 
-class ModelVolume;
 class PrintObject;
+struct LayerShellLevels;
 
 enum class ShellSide { Top, Bottom };
 
@@ -126,21 +127,6 @@ struct ShellRampZone
     const ShellRampProfile &profile(ShellSide side) const { return side == ShellSide::Top ? top : bottom; }
 };
 
-struct ShellDepthFieldParams
-{
-    // Longest mesh edge at a zone's boundary, in mm.
-    double fine_edge { 0.25 };
-    // Longest mesh edge where the distance is solved, in mm.
-    double coarse_edge { 0.5 };
-    // Growth of the edge length away from a zone's boundary, mm per mm, from fine_edge up to coarse_edge.
-    double edge_growth { 0.1 };
-    // How far in mm a query point may lie off a part's surface and still be on it. A point further off has no opinion.
-    double surface_tolerance { 0.5 };
-    // The distance is resolved this far in mm past the end of the zone's longer ramp, so that where the ramp ends is
-    // found to within a raster sample.
-    double outside_margin { 1. };
-};
-
 // The shell rule over the surface of one object, fed by all its Shell Ramp modifiers.
 //
 // The part meshes, the zone meshes and every query point share one frame, in unscaled mm. That has to be the frame of
@@ -150,28 +136,16 @@ class ShellDepthField
 public:
     // Returns nullptr if no zone changes a shell anywhere on the surface of its part: there is no zone, neither of a
     // zone's profiles is active, or its modifier does not reach the surface (it lies wholly inside or outside the part).
+    // `distance` sets the edge lengths, their growth and the surface tolerance of the zones' distances, beyond which a
+    // point has no opinion; the field sets their limits. Each zone's distance is resolved `outside_margin` mm past the
+    // end of its longer ramp, so that where the ramp ends is found to within a raster sample.
     static std::shared_ptr<const ShellDepthField> build(const std::vector<indexed_triangle_set> &parts, const std::vector<ShellRampZone> &zones,
-                                                        const ShellDepthFieldParams &params);
-
-    ~ShellDepthField();
-    ShellDepthField(const ShellDepthField &)            = delete;
-    ShellDepthField &operator=(const ShellDepthField &) = delete;
-
-    // Number of zones passed to build(). Zone indices below are indices into that vector.
-    size_t zone_count() const;
-    // Whether the zone changes a shell anywhere on the surface.
-    bool   zone_active(size_t zone) const;
-    // The profile of the zone on the given side.
-    const ShellRampProfile &profile(size_t zone, ShellSide side) const;
-    // Signed geodesic distance in mm from the zone's boundary to the nearest point of its part's surface to p,
-    // saturated at 0 inside the zone and at the end of its longer ramp plus outside_margin outside it, which is also
-    // what a point further than surface_tolerance off the part gets. Infinite for an inactive zone.
-    double signed_distance(size_t zone, const Vec3d &p) const;
+                                                        const SurfaceZoneDistanceParams &distance, double outside_margin);
 
     // How many layers from a surface on the given side, at the surface point nearest to p, are in the shell, combined
     // over the zones as the top of the file describes; none where no zone decides it. offsets[k] is the Z distance from
     // the surface's layer to the layer k layers away, as make_layer_shell_levels() takes them, so the count is at most
-    // offsets.size().
+    // offsets.size(). The rule at one point, which make_layer_shell_levels() applies to a raster of them.
     std::optional<size_t> solid_layers(ShellSide side, const Vec3d &p, const std::vector<double> &offsets) const;
 
     // Whether any zone or its ramp may reach into the box. If not, no zone decides the shell anywhere in it.
@@ -181,14 +155,23 @@ public:
     // A rule holding wherever the rule of any active profile of the side holds: the largest of their layer counts and
     // of their thicknesses. No layers and no thickness if no profile ramps that side.
     ShellRule     deepest(ShellSide side) const;
-    // Triangles of the remeshed surfaces of all zones, for diagnostics.
-    size_t        triangle_count() const;
 
 private:
-    struct Impl;
-    explicit ShellDepthField(std::unique_ptr<const Impl> impl);
+    struct ZoneField
+    {
+        ShellRampProfile    top;
+        ShellRampProfile    bottom;
+        SurfaceZoneDistance distance;
 
-    std::unique_ptr<const Impl> m_impl;
+        bool                    active() const { return distance.active(); }
+        const ShellRampProfile &profile(ShellSide side) const { return side == ShellSide::Top ? top : bottom; }
+    };
+
+    ShellDepthField() = default;
+    friend LayerShellLevels make_layer_shell_levels(const ShellDepthField &field, const BoundingBox &extents, double z,
+                                                    const std::vector<double> &top_offsets, const std::vector<double> &bottom_offsets);
+
+    std::vector<ZoneField> m_zones;
 };
 
 // The field thresholded over one layer, for the surfaces of one side.
@@ -221,9 +204,6 @@ LayerShellLevels make_layer_shell_levels(const ShellDepthField &field, const Bou
 
 // The levels of every layer of the object, in parallel. Empty for a layer no zone reaches.
 std::vector<LayerShellLevels> make_shell_levels(const ShellDepthField &field, const PrintObject &object);
-
-// A modifier, and the part it modifies.
-using ModifierOnPart = std::pair<const ModelVolume*, const ModelVolume*>;
 
 // The shell depth field of the object, fed by every modifier region with a top or bottom Shell Ramp. nullptr if there
 // is none, or none changes a shell on the surface of a part. A modifier gets no zone on a part where its shell settings,

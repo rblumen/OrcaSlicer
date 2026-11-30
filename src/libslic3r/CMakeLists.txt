@@ -574,8 +574,6 @@ set(lisbslic3r_sources
     VariableWidth.hpp
     WallBand.cpp
     WallBand.hpp
-    WallBandShape.cpp
-    WallBandShape.hpp
     WallThicknessField.cpp
     WallThicknessField.hpp
     Zipper.cpp

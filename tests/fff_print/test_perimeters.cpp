@@ -14,7 +14,6 @@
 #include "libslic3r/Model.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 
-#include <boost/algorithm/string/predicate.hpp>
 #include <algorithm>
 #include <cmath>
 #include "libslic3r/PrintConfig.hpp"
@@ -29,8 +28,6 @@
 #include "libslic3r/Config.hpp"
 #include "libslic3r/PrintBase.hpp"
 #include "libslic3r/TriangleSelector.hpp"
-#include "libslic3r/Arachne/utils/ExtrusionJunction.hpp"
-#include "libslic3r/Arachne/utils/ExtrusionLine.hpp"
 #include "libslic3r/Arachne/BeadingStrategy/BeadingStrategy.hpp"
 #include "libslic3r/Arachne/BeadingStrategy/BeadingStrategyFactory.hpp"
 #include "libslic3r/Arachne/WallToolPaths.hpp"
@@ -38,10 +35,8 @@
 #include "libslic3r/Geometry.hpp"
 #include "libslic3r/Line.hpp"
 #include "libslic3r/WallBand.hpp"
-#include <functional>
 #include <initializer_list>
 #include <limits>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -1807,84 +1802,46 @@ size_t regions_with_walls(const Layer &layer)
     return (size_t)std::count_if(layer.regions().begin(), layer.regions().end(), [](const LayerRegion *region) { return ! region->perimeters.empty(); });
 }
 
-// A box modifier over x = x0..x1 and z = z0..z1, spanning y = -5..25 so it sticks out of the parts in Y.
-struct ModifierBox
+// The part configs of slice_parts_with_modifiers() for parts with the given wall counts, -1 keeping the process value.
+std::vector<DynamicPrintConfig> wall_parts(std::initializer_list<int> wall_loops)
 {
-    double             x0, x1;
-    double             z0, z1;
-    DynamicPrintConfig config;
-};
-
-// Touching 20x20x2 parts side by side from x = 0, the i-th at x = 20i..20i+20 with part_wall_loops[i] walls (-1 keeps
-// the process value), and the modifiers in the order given. `edit` may change the object before it is sliced.
-Print &slice_parts_with_modifiers(Print &print, Model &model, const DynamicPrintConfig &config, const std::vector<int> &part_wall_loops,
-                                  const std::vector<ModifierBox> &modifiers, const std::function<void(ModelObject&)> &edit = {})
-{
-    Test::init_print({ make_cube(20., 20., 2.) }, print, model, config, nullptr, false);
-    ModelObject *object = model.objects.front();
-    for (size_t i = 0; i < part_wall_loops.size(); ++ i) {
-        ModelVolume *part = object->volumes.front();
-        if (i > 0) {
-            TriangleMesh mesh = make_cube(20., 20., 2.);
-            mesh.translate(float(20. * double(i)), 0.f, 0.f);
-            part = object->add_volume(std::move(mesh), ModelVolumeType::MODEL_PART, false);
-        }
-        if (part_wall_loops[i] >= 0)
-            part->config.set("wall_loops", part_wall_loops[i]);
+    std::vector<DynamicPrintConfig> out;
+    for (const int loops : wall_loops) {
+        DynamicPrintConfig &config = out.emplace_back();
+        if (loops >= 0)
+            config.set_deserialize_strict({ { "wall_loops", loops } });
     }
-    for (const ModifierBox &box : modifiers) {
-        TriangleMesh mesh = make_cube(box.x1 - box.x0, 30., box.z1 - box.z0);
-        mesh.translate(float(box.x0), -5.f, float(box.z0));
-        object->add_volume(std::move(mesh), ModelVolumeType::PARAMETER_MODIFIER, false)->config.apply(box.config);
-    }
-    if (edit)
-        edit(*object);
-    print.apply(model, config);
-    print.process();
-    return print;
-}
-
-// A modifier over the whole height of the parts.
-ModifierBox modifier_box(double x0, double x1, const DynamicPrintConfig &config) { return { x0, x1, -1., 3., config }; }
-
-// The base wall counts the regions of modifiers with a ramped transition are keyed to, in increasing order.
-std::vector<int> wall_ramp_base_loops(const Print &print)
-{
-    const PrintObject &object = *print.objects().front();
-    std::vector<int> out;
-    for (size_t i = 0; i < object.num_printing_regions(); ++ i)
-        if (const int base = object.printing_region(i).wall_ramp_base_loops(); base >= 0)
-            out.emplace_back(base);
-    std::sort(out.begin(), out.end());
     return out;
 }
 
-std::string perimeter_warnings(const Print &print)
-{
-    std::string text;
-    for (const auto &warning : print.objects().front()->step_state_with_warnings(posPerimeters).warnings)
-        text += warning.message;
-    return text;
-}
+std::string perimeter_warnings(const Print &print) { return step_warnings(print, posPerimeters); }
 
 } // namespace
 
 // Hard gives the modifier closed walls of its own, so walls run inside the part along the modifier's outline. The Ramp
-// transition merges the modifier's region with the part's, which walls the outline of the part only.
-TEST_CASE("A modifier with more walls and a ramped transition shares the part's walls instead of walling its outline inside the part", "[Perimeters][WallRamp]")
+// transition merges the modifier's region with the part's, which walls the outline of the part only, without a warning,
+// whether the modifier thickens the walls, thins them, or takes them away.
+TEST_CASE("A modifier with a ramped transition shares the part's walls instead of walling its outline inside the part", "[Perimeters][WallRamp]")
 {
+    struct Variant { const char *name; int part_wall_loops; int modifier_wall_loops; };
+    const Variant variant = GENERATE(Variant{ "more walls", 2, 4 }, Variant{ "fewer walls", 4, 2 }, Variant{ "no walls", 2, 0 });
+    CAPTURE(variant.name);
+
     Print hard_print, ramp_print;
     Model hard_model, ramp_model;
-    part_with_wall_modifier(hard_print, hard_model, wall_ramp_config("arachne"), wall_modifier_config({}));
-    part_with_wall_modifier(ramp_print, ramp_model, wall_ramp_config("arachne"), wall_modifier_config({ { "wall_loops_transition", "ramp" } }));
+    const DynamicPrintConfig config = wall_ramp_config("arachne", variant.part_wall_loops);
+    part_with_wall_modifier(hard_print, hard_model, config, wall_modifier_config({ { "wall_loops", variant.modifier_wall_loops } }));
+    part_with_wall_modifier(ramp_print, ramp_model, config,
+                            wall_modifier_config({ { "wall_loops", variant.modifier_wall_loops }, { "wall_loops_transition", "ramp" } }));
     const Layer *hard = layer_at(hard_print, ramp_layer_z);
     const Layer *ramp = layer_at(ramp_print, ramp_layer_z);
     REQUIRE(hard != nullptr);
     REQUIRE(ramp != nullptr);
 
-    // At least one wall of each region along the 14mm of the strip.
-    CHECK(buried_wall_length(*hard) > 2. * 14.);
-    CHECK(regions_with_walls(*hard) == 2);
+    // On Hard, at least one wall of each region with walls along the 14mm of the strip.
+    const size_t hard_regions = variant.modifier_wall_loops > 0 ? 2 : 1;
+    CHECK(buried_wall_length(*hard) > double(hard_regions) * 14.);
+    CHECK(regions_with_walls(*hard) == hard_regions);
     CHECK_THAT(buried_wall_length(*ramp), Catch::Matchers::WithinAbs(0., 0.5));
     CHECK(regions_with_walls(*ramp) == 1);
     CHECK(perimeter_warnings(ramp_print).empty());
@@ -1907,47 +1864,6 @@ TEST_CASE("A modifier on the Hard transition slices as one without the wall coun
     CHECK_THAT(max_difference(unset.perimeters, hard.perimeters), Catch::Matchers::WithinAbs(0., 1.));
     CHECK_THAT(max_difference(unset.fills,      hard.fills),      Catch::Matchers::WithinAbs(0., 1.));
     CHECK(perimeter_warnings(hard_print).empty());
-}
-
-// A modifier thinning the walls merges with the part like one thickening them.
-TEST_CASE("A modifier with fewer walls and a ramped transition shares the part's walls instead of walling its outline inside the part", "[Perimeters][WallRamp]")
-{
-    Print hard_print, ramp_print;
-    Model hard_model, ramp_model;
-    part_with_wall_modifier(hard_print, hard_model, wall_ramp_config("arachne", 4), wall_modifier_config({ { "wall_loops", 2 } }));
-    part_with_wall_modifier(ramp_print, ramp_model, wall_ramp_config("arachne", 4),
-                            wall_modifier_config({ { "wall_loops", 2 }, { "wall_loops_transition", "ramp" } }));
-    const Layer *hard = layer_at(hard_print, ramp_layer_z);
-    const Layer *ramp = layer_at(ramp_print, ramp_layer_z);
-    REQUIRE(hard != nullptr);
-    REQUIRE(ramp != nullptr);
-
-    // At least one wall of each region along the 14mm of the strip.
-    CHECK(buried_wall_length(*hard) > 2. * 14.);
-    CHECK(regions_with_walls(*hard) == 2);
-    CHECK_THAT(buried_wall_length(*ramp), Catch::Matchers::WithinAbs(0., 0.5));
-    CHECK(regions_with_walls(*ramp) == 1);
-    CHECK(perimeter_warnings(ramp_print).empty());
-}
-
-// A modifier may thin the walls down to none. It merges with the part like any other, without a warning.
-TEST_CASE("A modifier without walls and with a ramped transition shares the part's walls", "[Perimeters][WallRamp]")
-{
-    Print hard_print, ramp_print;
-    Model hard_model, ramp_model;
-    part_with_wall_modifier(hard_print, hard_model, wall_ramp_config("arachne"), wall_modifier_config({ { "wall_loops", 0 } }));
-    part_with_wall_modifier(ramp_print, ramp_model, wall_ramp_config("arachne"),
-                            wall_modifier_config({ { "wall_loops", 0 }, { "wall_loops_transition", "ramp" } }));
-    const Layer *hard = layer_at(hard_print, ramp_layer_z);
-    const Layer *ramp = layer_at(ramp_print, ramp_layer_z);
-    REQUIRE(hard != nullptr);
-    REQUIRE(ramp != nullptr);
-
-    // On Hard the part walls its side of the modifier's outline.
-    CHECK(buried_wall_length(*hard) > 14.);
-    CHECK_THAT(buried_wall_length(*ramp), Catch::Matchers::WithinAbs(0., 0.5));
-    CHECK(regions_with_walls(*ramp) == 1);
-    CHECK(perimeter_warnings(ramp_print).empty());
 }
 
 // The Ramp transition needs a taper ratio above 0, and the part's walls can only be shared when the rest of the wall
@@ -1978,12 +1894,12 @@ TEST_CASE("A modifier with a ramped transition over parts with different wall co
 {
     Print print;
     Model model;
-    slice_parts_with_modifiers(print, model, wall_ramp_config("arachne"), { 2, 3 },
+    slice_parts_with_modifiers(print, model, wall_ramp_config("arachne"), wall_parts({ 2, 3 }),
                                { modifier_box(15., 25., wall_modifier_config({ { "wall_loops_transition", "ramp" } })) });
     const Layer *layer = layer_at(print, ramp_layer_z);
     REQUIRE(layer != nullptr);
 
-    CHECK(wall_ramp_base_loops(print) == std::vector<int>{ 2, 3 });
+    CHECK(ramp_bases(print, &RampKey::wall_base) == std::vector<int>{ 2, 3 });
     CHECK_THAT(buried_wall_length(*layer, 15.), Catch::Matchers::WithinAbs(0., 0.5));
     CHECK_THAT(buried_wall_length(*layer, 25.), Catch::Matchers::WithinAbs(0., 0.5));
     CHECK(perimeter_warnings(print).empty());
@@ -1994,12 +1910,12 @@ TEST_CASE("A modifier with a ramped transition over parts with the same wall cou
 {
     Print print;
     Model model;
-    slice_parts_with_modifiers(print, model, wall_ramp_config("arachne"), { 2, 2 },
+    slice_parts_with_modifiers(print, model, wall_ramp_config("arachne"), wall_parts({ 2, 2 }),
                                { modifier_box(15., 25., wall_modifier_config({ { "wall_loops_transition", "ramp" } })) });
     const Layer *layer = layer_at(print, ramp_layer_z);
     REQUIRE(layer != nullptr);
 
-    CHECK(wall_ramp_base_loops(print) == std::vector<int>{ 2 });
+    CHECK(ramp_bases(print, &RampKey::wall_base) == std::vector<int>{ 2 });
     CHECK_THAT(buried_wall_length(*layer, 15.), Catch::Matchers::WithinAbs(0., 0.5));
     CHECK_THAT(buried_wall_length(*layer, 25.), Catch::Matchers::WithinAbs(0., 0.5));
 }
@@ -2011,13 +1927,13 @@ TEST_CASE("Changing the part's wall count re-keys the region of a modifier with 
     Model model;
     const DynamicPrintConfig config = wall_ramp_config("arachne");
     part_with_wall_modifier(print, model, config, wall_modifier_config({ { "wall_loops_transition", "ramp" } }));
-    REQUIRE(wall_ramp_base_loops(print) == std::vector<int>{ 2 });
+    REQUIRE(ramp_bases(print, &RampKey::wall_base) == std::vector<int>{ 2 });
 
     ModelVolume *part = model.objects.front()->volumes.front();
     REQUIRE(part->is_model_part());
     part->config.set("wall_loops", 3);
     print.apply(model, config);
-    CHECK(wall_ramp_base_loops(print) == std::vector<int>{ 3 });
+    CHECK(ramp_bases(print, &RampKey::wall_base) == std::vector<int>{ 3 });
     CHECK(print.objects().front()->is_step_done(posSlice));
     CHECK_FALSE(print.objects().front()->is_step_done(posPerimeters));
 
@@ -2056,7 +1972,7 @@ TEST_CASE("Print validation warns once per object that the Ramp transition needs
     const DynamicPrintConfig modifier = wall_modifier_config({ { "wall_loops_transition", variant.transition } });
     Print print;
     Model model;
-    slice_parts_with_modifiers(print, model, config, { -1 },
+    slice_parts_with_modifiers(print, model, config, wall_parts({ -1 }),
                                { modifier_box(15., 25., modifier), modifier_box(-5., 5., modifier) });
     CHECK(classic_ramp_warnings(print) == variant.warnings);
 }
@@ -2072,7 +1988,7 @@ TEST_CASE("With the Classic wall generator a modifier on the Ramp transition sli
     part_with_wall_modifier(hard_print, hard_model, wall_ramp_config("classic"), wall_modifier_config({ { "wall_loops", modifier_wall_loops } }));
     part_with_wall_modifier(ramp_print, ramp_model, wall_ramp_config("classic"),
                             wall_modifier_config({ { "wall_loops", modifier_wall_loops }, { "wall_loops_transition", "ramp" } }));
-    CHECK(wall_ramp_base_loops(ramp_print).empty());
+    CHECK(ramp_bases(ramp_print, &RampKey::wall_base).empty());
     const SliceLengths hard = slice_lengths(hard_print);
     const SliceLengths ramp = slice_lengths(ramp_print);
     REQUIRE(hard.perimeters.size() == ramp.perimeters.size());
@@ -2091,13 +2007,13 @@ TEST_CASE("Switching the wall generator re-keys the region of a modifier on the 
     Model model;
     DynamicPrintConfig config = wall_ramp_config("arachne");
     part_with_wall_modifier(print, model, config, wall_modifier_config({ { "wall_loops_transition", "ramp" } }));
-    REQUIRE(wall_ramp_base_loops(print) == std::vector<int>{ 2 });
+    REQUIRE(ramp_bases(print, &RampKey::wall_base) == std::vector<int>{ 2 });
     REQUIRE(layer_at(print, ramp_layer_z) != nullptr);
     REQUIRE(regions_with_walls(*layer_at(print, ramp_layer_z)) == 1);
 
     config.set_deserialize_strict({ { "wall_generator", "classic" } });
     print.apply(model, config);
-    CHECK(wall_ramp_base_loops(print).empty());
+    CHECK(ramp_bases(print, &RampKey::wall_base).empty());
     print.process();
     REQUIRE(layer_at(print, ramp_layer_z) != nullptr);
     CHECK(buried_wall_length(*layer_at(print, ramp_layer_z)) > 2. * 14.);
@@ -2105,137 +2021,50 @@ TEST_CASE("Switching the wall generator re-keys the region of a modifier on the 
 
     config.set_deserialize_strict({ { "wall_generator", "arachne" } });
     print.apply(model, config);
-    CHECK(wall_ramp_base_loops(print) == std::vector<int>{ 2 });
+    CHECK(ramp_bases(print, &RampKey::wall_base) == std::vector<int>{ 2 });
     print.process();
     REQUIRE(layer_at(print, ramp_layer_z) != nullptr);
     CHECK_THAT(buried_wall_length(*layer_at(print, ramp_layer_z)), Catch::Matchers::WithinAbs(0., 0.5));
     CHECK(regions_with_walls(*layer_at(print, ramp_layer_z)) == 1);
 }
 
-// Locally reinforced walls contradict spiral vase mode, so validation rejects a Ramp modifier there instead of falling back.
-TEST_CASE("Print validation rejects a modifier with the Ramp transition in spiral vase mode", "[Perimeters][WallRamp]")
+// The wall count transition and its taper ratio are applied when the walls are generated, so switching a modifier to
+// the Ramp transition, back to Hard, or to a taper ratio of 0, which keeps the hard step and warns, regenerates the
+// walls from the existing slices.
+TEST_CASE("Switching a modifier's wall count transition or taper ratio regenerates its walls without reslicing", "[Perimeters][WallRamp]")
 {
-    struct Variant { const char *wall_generator; const char *transition; bool spiral_mode; bool error; };
-    const Variant variant = GENERATE(
-        Variant{ "arachne", "ramp", true,  true },
-        Variant{ "classic", "ramp", true,  true },
-        Variant{ "arachne", "hard", true,  false },
-        Variant{ "arachne", "ramp", false, false });
-    CAPTURE(variant.wall_generator, variant.transition, variant.spiral_mode);
+    struct Variant { const char *name; const char *before; const char *after; double after_taper_ratio; };
+    const Variant variant = GENERATE(Variant{ "hard to ramp", "hard", "ramp", 10. }, Variant{ "ramp to hard", "ramp", "hard", 10. },
+                                     Variant{ "taper ratio to 0", "ramp", "ramp", 0. });
+    CAPTURE(variant.name);
+    // The modifier's outline is walled where its region keeps its own walls, and not where it shares the part's.
+    auto check_walls = [](const Print &print, bool shared) {
+        const Layer *layer = layer_at(print, ramp_layer_z);
+        REQUIRE(layer != nullptr);
+        if (shared)
+            CHECK_THAT(buried_wall_length(*layer), Catch::Matchers::WithinAbs(0., 0.5));
+        else
+            CHECK(buried_wall_length(*layer) > 2. * 14.);
+    };
 
-    // Resetting the extruder at each layer keeps relative extrusion from failing validation for its own reason.
-    DynamicPrintConfig config = wall_ramp_config(variant.wall_generator);
-    config.set_deserialize_strict({ { "spiral_mode", variant.spiral_mode ? 1 : 0 }, { "layer_change_gcode", "G92 E0" } });
-    Print print;
-    Model model;
-    Test::init_print({ make_cube(20., 20., 2.) }, print, model, config, nullptr, false);
-    TriangleMesh modifier = make_cube(10., 30., 4.);
-    modifier.translate(15.f, -5.f, -1.f);
-    model.objects.front()->add_volume(std::move(modifier), ModelVolumeType::PARAMETER_MODIFIER, false)
-        ->config.apply(wall_modifier_config({ { "wall_loops_transition", variant.transition } }));
-    print.apply(model, config);
-
-    std::vector<StringObjectException> warnings;
-    const StringObjectException result = print.validate(&warnings);
-    if (variant.error) {
-        CHECK_THAT(result.string, Catch::Matchers::ContainsSubstring("can't be used with Spiral vase mode"));
-        CHECK(result.opt_key == "wall_loops_transition");
-    } else {
-        CHECK(result.string.empty());
-    }
-    // The error replaces the fallback warning.
-    CHECK(std::none_of(warnings.begin(), warnings.end(), [](const StringObjectException &w) { return w.opt_key == "wall_generator"; }));
-}
-
-// Without a ramp band in spiral vase mode the modifier is not keyed into the part's walls, and toggling the mode re-keys it.
-TEST_CASE("Toggling spiral vase mode re-keys the region of a modifier on the Ramp transition", "[Perimeters][WallRamp]")
-{
-    DynamicPrintConfig config = wall_ramp_config("arachne");
-    Print print;
-    Model model;
-    Test::init_print({ make_cube(20., 20., 2.) }, print, model, config, nullptr, false);
-    TriangleMesh modifier = make_cube(10., 30., 4.);
-    modifier.translate(15.f, -5.f, -1.f);
-    model.objects.front()->add_volume(std::move(modifier), ModelVolumeType::PARAMETER_MODIFIER, false)
-        ->config.apply(wall_modifier_config({ { "wall_loops_transition", "ramp" } }));
-    print.apply(model, config);
-    CHECK(wall_ramp_base_loops(print) == std::vector<int>{ 2 });
-
-    config.set_deserialize_strict({ { "spiral_mode", 1 } });
-    print.apply(model, config);
-    CHECK(wall_ramp_base_loops(print).empty());
-
-    config.set_deserialize_strict({ { "spiral_mode", 0 } });
-    print.apply(model, config);
-    CHECK(wall_ramp_base_loops(print) == std::vector<int>{ 2 });
-}
-
-// Switching a modifier to the Ramp transition regenerates the walls from the existing slices.
-TEST_CASE("Switching a modifier to the Ramp transition regenerates its walls without reslicing", "[Perimeters][WallRamp]")
-{
     Print print;
     Model model;
     const DynamicPrintConfig config = wall_ramp_config("arachne");
-    part_with_wall_modifier(print, model, config, wall_modifier_config({}));
-    REQUIRE(layer_at(print, ramp_layer_z) != nullptr);
-    REQUIRE(buried_wall_length(*layer_at(print, ramp_layer_z)) > 2. * 14.);
+    part_with_wall_modifier(print, model, config, wall_modifier_config({ { "wall_loops_transition", variant.before }, { "wall_ramp_taper_ratio", 10. } }));
+    check_walls(print, std::string(variant.before) == "ramp");
 
     ModelVolume *modifier = model.objects.front()->volumes.back();
     REQUIRE(modifier->is_modifier());
-    modifier->config.apply(wall_modifier_config({ { "wall_loops_transition", "ramp" } }));
+    modifier->config.apply(wall_modifier_config({ { "wall_loops_transition", variant.after }, { "wall_ramp_taper_ratio", variant.after_taper_ratio } }));
     print.apply(model, config);
+    CHECK(ramp_bases(print, &RampKey::wall_base).empty() == (std::string(variant.after) == "hard"));
     CHECK(print.objects().front()->is_step_done(posSlice));
     CHECK_FALSE(print.objects().front()->is_step_done(posPerimeters));
 
     print.process();
-    REQUIRE(layer_at(print, ramp_layer_z) != nullptr);
-    CHECK_THAT(buried_wall_length(*layer_at(print, ramp_layer_z)), Catch::Matchers::WithinAbs(0., 0.5));
-}
-
-// Switching back to Hard drops the key and walls the modifier's outline again, from the existing slices.
-TEST_CASE("Switching a modifier back to the Hard transition walls its outline again without reslicing", "[Perimeters][WallRamp]")
-{
-    Print print;
-    Model model;
-    const DynamicPrintConfig config = wall_ramp_config("arachne");
-    part_with_wall_modifier(print, model, config, wall_modifier_config({ { "wall_loops_transition", "ramp" } }));
-    REQUIRE(layer_at(print, ramp_layer_z) != nullptr);
-    REQUIRE_THAT(buried_wall_length(*layer_at(print, ramp_layer_z)), Catch::Matchers::WithinAbs(0., 0.5));
-
-    ModelVolume *modifier = model.objects.front()->volumes.back();
-    REQUIRE(modifier->is_modifier());
-    modifier->config.apply(wall_modifier_config({ { "wall_loops_transition", "hard" } }));
-    print.apply(model, config);
-    CHECK(wall_ramp_base_loops(print).empty());
-    CHECK(print.objects().front()->is_step_done(posSlice));
-    CHECK_FALSE(print.objects().front()->is_step_done(posPerimeters));
-
-    print.process();
-    REQUIRE(layer_at(print, ramp_layer_z) != nullptr);
-    CHECK(buried_wall_length(*layer_at(print, ramp_layer_z)) > 2. * 14.);
-}
-
-// The taper ratio alone decides between the ramp and the hard step: 0 brings the hard step back.
-TEST_CASE("Changing the taper ratio of a modifier with a ramped transition regenerates its walls without reslicing", "[Perimeters][WallRamp]")
-{
-    Print print;
-    Model model;
-    const DynamicPrintConfig config = wall_ramp_config("arachne");
-    part_with_wall_modifier(print, model, config, wall_modifier_config({ { "wall_loops_transition", "ramp" }, { "wall_ramp_taper_ratio", 10. } }));
-    REQUIRE(layer_at(print, ramp_layer_z) != nullptr);
-    REQUIRE_THAT(buried_wall_length(*layer_at(print, ramp_layer_z)), Catch::Matchers::WithinAbs(0., 0.5));
-
-    ModelVolume *modifier = model.objects.front()->volumes.back();
-    REQUIRE(modifier->is_modifier());
-    modifier->config.apply(wall_modifier_config({ { "wall_loops_transition", "ramp" }, { "wall_ramp_taper_ratio", 0. } }));
-    print.apply(model, config);
-    CHECK(print.objects().front()->is_step_done(posSlice));
-    CHECK_FALSE(print.objects().front()->is_step_done(posPerimeters));
-
-    print.process();
-    REQUIRE(layer_at(print, ramp_layer_z) != nullptr);
-    CHECK(buried_wall_length(*layer_at(print, ramp_layer_z)) > 2. * 14.);
-    CHECK_FALSE(perimeter_warnings(print).empty());
+    const bool shared = std::string(variant.after) == "ramp" && variant.after_taper_ratio > 0.;
+    check_walls(print, shared);
+    CHECK(perimeter_warnings(print).empty() == (shared || std::string(variant.after) == "hard"));
 }
 
 // The piece of the modifier over the part with 3 walls has as many walls as the part with 2, which it must not join.
@@ -2243,11 +2072,11 @@ TEST_CASE("A modifier with a ramped transition shares walls only with the part i
 {
     Print print;
     Model model;
-    slice_parts_with_modifiers(print, model, wall_ramp_config("arachne"), { 2, 3 },
+    slice_parts_with_modifiers(print, model, wall_ramp_config("arachne"), wall_parts({ 2, 3 }),
                                { modifier_box(15., 25., wall_modifier_config({ { "wall_loops", 2 }, { "wall_loops_transition", "ramp" } })) });
     const Layer *layer = layer_at(print, ramp_layer_z);
     REQUIRE(layer != nullptr);
-    CHECK(wall_ramp_base_loops(print) == std::vector<int>{ 2, 3 });
+    CHECK(ramp_bases(print, &RampKey::wall_base) == std::vector<int>{ 2, 3 });
     CHECK_THAT(buried_wall_length(*layer, 25.), Catch::Matchers::WithinAbs(0., 0.5));
     CHECK_THAT(buried_wall_length(*layer, 15.), Catch::Matchers::WithinAbs(0., 0.5));
 }
@@ -2257,7 +2086,7 @@ TEST_CASE("A modifier with a ramped transition is not taken by an earlier part o
 {
     Print print;
     Model model;
-    slice_parts_with_modifiers(print, model, wall_ramp_config("arachne"), { 4, 2 },
+    slice_parts_with_modifiers(print, model, wall_ramp_config("arachne"), wall_parts({ 4, 2 }),
                                { modifier_box(25., 35., wall_modifier_config({ { "wall_loops_transition", "ramp" } })) });
     const Layer *layer = layer_at(print, ramp_layer_z);
     REQUIRE(layer != nullptr);
@@ -2270,7 +2099,7 @@ TEST_CASE("Nested modifiers with ramped transitions share the part's walls", "[P
 {
     Print print;
     Model model;
-    slice_parts_with_modifiers(print, model, wall_ramp_config("arachne"), { -1 },
+    slice_parts_with_modifiers(print, model, wall_ramp_config("arachne"), wall_parts({ -1 }),
                                { modifier_box(10., 30., wall_modifier_config({ { "wall_loops_transition", "ramp" } })),
                                  modifier_box(14., 30., wall_modifier_config({ { "wall_loops", 6 }, { "wall_loops_transition", "ramp" } })) });
     const Layer *layer = layer_at(print, ramp_layer_z);
@@ -2287,41 +2116,15 @@ TEST_CASE("A modifier nested inside one with a ramped transition does not inheri
 {
     Print print;
     Model model;
-    slice_parts_with_modifiers(print, model, wall_ramp_config("arachne"), { -1 },
+    slice_parts_with_modifiers(print, model, wall_ramp_config("arachne"), wall_parts({ -1 }),
                                { modifier_box(10., 30., wall_modifier_config({ { "wall_loops_transition", "ramp" } })),
                                  modifier_box(14., 30., wall_modifier_config({ { "wall_loops", 6 } })) });
     const Layer *layer = layer_at(print, ramp_layer_z);
     REQUIRE(layer != nullptr);
     // Only the outer modifier is keyed.
-    CHECK(wall_ramp_base_loops(print) == std::vector<int>{ 2 });
+    CHECK(ramp_bases(print, &RampKey::wall_base) == std::vector<int>{ 2 });
     CHECK_THAT(buried_wall_length(*layer, 10.), Catch::Matchers::WithinAbs(0., 0.5));
     CHECK(buried_wall_length(*layer, 14.) > 2. * 14.);
-}
-
-// The Ramp transition set in the process or on a part is not a modifier's own setting, so it changes nothing.
-TEST_CASE("The Ramp transition set in the process or on a part has no effect", "[Perimeters][WallRamp]")
-{
-    const std::string where = GENERATE("process", "part");
-    CAPTURE(where);
-
-    DynamicPrintConfig ramp_config = wall_ramp_config("arachne");
-    if (where == "process")
-        ramp_config.set_deserialize_strict({ { "wall_loops_transition", "ramp" } });
-    Print plain_print, ramp_print;
-    Model plain_model, ramp_model;
-    slice_parts_with_modifiers(plain_print, plain_model, wall_ramp_config("arachne"), { -1 }, { modifier_box(15., 25., wall_modifier_config({})) });
-    slice_parts_with_modifiers(ramp_print, ramp_model, ramp_config, { -1 }, { modifier_box(15., 25., wall_modifier_config({})) },
-                               [&where](ModelObject &object) {
-                                   if (where == "part")
-                                       object.volumes.front()->config.set_key_value("wall_loops_transition",
-                                           new ConfigOptionEnum<CountTransition>(CountTransition::Ramp));
-                               });
-    CHECK(wall_ramp_base_loops(ramp_print).empty());
-    const SliceLengths plain = slice_lengths(plain_print);
-    const SliceLengths ramp  = slice_lengths(ramp_print);
-    REQUIRE(plain.perimeters.size() == ramp.perimeters.size());
-    CHECK_THAT(max_difference(plain.perimeters, ramp.perimeters), Catch::Matchers::WithinAbs(0., 1.));
-    CHECK_THAT(max_difference(plain.fills,      ramp.fills),      Catch::Matchers::WithinAbs(0., 1.));
 }
 
 // The part supplies the walls of the merged group even where the modifier's denser infill would otherwise pick the
@@ -2330,9 +2133,9 @@ TEST_CASE("The part supplies the walls a modifier with a ramped transition and d
 {
     Print sparse_print, dense_print;
     Model sparse_model, dense_model;
-    slice_parts_with_modifiers(sparse_print, sparse_model, wall_ramp_config("arachne"), { -1 },
+    slice_parts_with_modifiers(sparse_print, sparse_model, wall_ramp_config("arachne"), wall_parts({ -1 }),
                                { modifier_box(15., 25., wall_modifier_config({ { "wall_loops_transition", "ramp" }, { "sparse_infill_density", "15%" } })) });
-    slice_parts_with_modifiers(dense_print, dense_model, wall_ramp_config("arachne"), { -1 },
+    slice_parts_with_modifiers(dense_print, dense_model, wall_ramp_config("arachne"), wall_parts({ -1 }),
                                { modifier_box(15., 25., wall_modifier_config({ { "wall_loops_transition", "ramp" }, { "sparse_infill_density", "50%" } })) });
     const SliceLengths sparse = slice_lengths(sparse_print);
     const SliceLengths dense  = slice_lengths(dense_print);
@@ -2347,7 +2150,7 @@ TEST_CASE("A modifier with a ramped transition covering its part's whole cross-s
     Print print;
     Model model;
     // Covers the part at x = 0..20 from z = 1 up.
-    slice_parts_with_modifiers(print, model, wall_ramp_config("arachne"), { 2, 4 },
+    slice_parts_with_modifiers(print, model, wall_ramp_config("arachne"), wall_parts({ 2, 4 }),
                                { ModifierBox{ -5., 20., 1., 3., wall_modifier_config({ { "wall_loops_transition", "ramp" } }) } });
     const Layer *covered = layer_at(print, 1.6);
     REQUIRE(covered != nullptr);
@@ -2355,37 +2158,170 @@ TEST_CASE("A modifier with a ramped transition covering its part's whole cross-s
     CHECK(buried_wall_length(*covered, 20.) > 2. * 14.);
 }
 
-// A height range changing the part's wall count keys the modifier's region per range, and both merge.
-TEST_CASE("A height range with its own wall count keys a modifier with a ramped transition per range", "[Perimeters][WallRamp]")
+namespace {
+
+// A count transition of the tests below that hold for the walls and the shells alike: its keys, the count of the part
+// in ramp_key_config(), and the part of the Ramp key that carries that count.
+struct RampKind
 {
+    const char *name;
+    const char *count_key;
+    const char *transition_key;
+    const char *taper_key;
+    int         base;
+    int RampKey::*base_field;
+};
+const RampKind wall_ramp_kind { "walls", "wall_loops", "wall_loops_transition", "wall_ramp_taper_ratio", 2, &RampKey::wall_base };
+const RampKind top_shell_ramp_kind { "top shell", "top_shell_layers", "top_shell_layers_transition", "top_shell_ramp_taper_ratio", 3,
+                                     &RampKey::top_base_layers };
+const RampKind bottom_shell_ramp_kind { "bottom shell", "bottom_shell_layers", "bottom_shell_layers_transition", "bottom_shell_ramp_taper_ratio", 3,
+                                        &RampKey::bottom_base_layers };
+
+// wall_ramp_config() with the shells of RampKind::base.
+DynamicPrintConfig ramp_key_config(const char *wall_generator = "arachne")
+{
+    DynamicPrintConfig config = wall_ramp_config(wall_generator);
+    config.set_deserialize_strict({ { "top_shell_layers", 3 }, { "bottom_shell_layers", 3 } });
+    return config;
+}
+
+// The first command the G-code of the plain slice differs at from that of the keyed one, empty if it is the same. The
+// plain slice's part has the process's config, the keyed slice's `keyed_part`.
+std::string gcode_difference(const DynamicPrintConfig &plain_config, const std::vector<ModifierBox> &plain_modifiers, const DynamicPrintConfig &keyed_config,
+                             const DynamicPrintConfig &keyed_part, const std::vector<ModifierBox> &keyed_modifiers)
+{
+    Print plain_print, keyed_print;
+    Model plain_model, keyed_model;
+    slice_parts_with_modifiers(plain_print, plain_model, plain_config, { DynamicPrintConfig() }, plain_modifiers);
+    slice_parts_with_modifiers(keyed_print, keyed_model, keyed_config, { keyed_part }, keyed_modifiers);
+    const std::vector<std::string> plain = gcode_commands(gcode(plain_print));
+    const std::vector<std::string> keyed = gcode_commands(gcode(keyed_print));
+    REQUIRE(plain.size() > 1000);
+    return first_difference(plain, keyed);
+}
+
+// A modifier with 2 more of the kind's count than the part, and the transition given, if any.
+DynamicPrintConfig ramp_key_modifier(const RampKind &kind, const char *transition)
+{
+    DynamicPrintConfig config;
+    config.set_deserialize_strict({ { kind.count_key, kind.base + 2 } });
+    if (transition != nullptr)
+        config.set_deserialize_strict({ { kind.transition_key, transition } });
+    return config;
+}
+
+} // namespace
+
+// Locally reinforced walls contradict spiral vase mode, which prints a single continuous wall, and it prints no top
+// shell and a fixed bottom, so validation rejects a Ramp modifier there instead of falling back.
+TEST_CASE("Print validation rejects a modifier with a Ramp transition in spiral vase mode", "[Perimeters][WallRamp][ShellRamp]")
+{
+    struct Variant { const char *wall_generator; const char *transition; bool spiral_mode; bool error; };
+    const RampKind kind    = GENERATE(wall_ramp_kind, top_shell_ramp_kind, bottom_shell_ramp_kind);
+    const Variant  variant = GENERATE(
+        Variant{ "arachne", "ramp", true,  true },
+        Variant{ "classic", "ramp", true,  true },
+        Variant{ "arachne", "hard", true,  false },
+        Variant{ "arachne", "ramp", false, false });
+    CAPTURE(kind.name, variant.wall_generator, variant.transition, variant.spiral_mode);
+
+    // Resetting the extruder at each layer keeps relative extrusion from failing validation for its own reason.
+    DynamicPrintConfig config = ramp_key_config(variant.wall_generator);
+    config.set_deserialize_strict({ { "spiral_mode", variant.spiral_mode ? 1 : 0 }, { "layer_change_gcode", "G92 E0" } });
     Print print;
     Model model;
-    slice_parts_with_modifiers(print, model, wall_ramp_config("arachne"), { -1 },
-                               { modifier_box(15., 25., wall_modifier_config({ { "wall_loops_transition", "ramp" } })) },
-                               [](ModelObject &object) {
+    apply_parts_with_modifiers(print, model, config, { DynamicPrintConfig() }, { modifier_box(15., 25., ramp_key_modifier(kind, variant.transition)) });
+
+    std::vector<StringObjectException> warnings;
+    const StringObjectException result = print.validate(&warnings);
+    if (variant.error) {
+        CHECK_THAT(result.string, Catch::Matchers::ContainsSubstring(kind.base_field == &RampKey::wall_base ? "Ramp wall count transition" :
+                                                                                                             "Ramp shell count transition"));
+        CHECK_THAT(result.string, Catch::Matchers::ContainsSubstring("can't be used with Spiral vase mode"));
+        CHECK(result.opt_key == kind.transition_key);
+    } else {
+        CHECK(result.string.empty());
+    }
+    // The error replaces the fallback warning.
+    CHECK(std::none_of(warnings.begin(), warnings.end(), [](const StringObjectException &w) { return w.opt_key == "wall_generator"; }));
+}
+
+// Without a ramp band or shells to ramp in spiral vase mode the modifier is not keyed, and toggling the mode re-keys it.
+TEST_CASE("Toggling spiral vase mode re-keys the region of a modifier on a Ramp transition", "[Perimeters][WallRamp][ShellRamp]")
+{
+    const RampKind kind = GENERATE(wall_ramp_kind, top_shell_ramp_kind, bottom_shell_ramp_kind);
+    CAPTURE(kind.name);
+
+    DynamicPrintConfig config = ramp_key_config();
+    Print print;
+    Model model;
+    apply_parts_with_modifiers(print, model, config, { DynamicPrintConfig() }, { modifier_box(15., 25., ramp_key_modifier(kind, "ramp")) });
+    CHECK(ramp_bases(print, kind.base_field) == std::vector<int>{ kind.base });
+
+    config.set_deserialize_strict({ { "spiral_mode", 1 } });
+    print.apply(model, config);
+    CHECK(ramp_bases(print, kind.base_field).empty());
+
+    config.set_deserialize_strict({ { "spiral_mode", 0 } });
+    print.apply(model, config);
+    CHECK(ramp_bases(print, kind.base_field) == std::vector<int>{ kind.base });
+}
+
+// The transition is a modifier's own setting: set in the process or on a part it keys no region.
+TEST_CASE("A Ramp transition set in the process or on a part keys no region", "[Perimeters][WallRamp][ShellRamp]")
+{
+    const RampKind    kind  = GENERATE(wall_ramp_kind, top_shell_ramp_kind, bottom_shell_ramp_kind);
+    const std::string where = GENERATE("process", "part");
+    CAPTURE(kind.name, where);
+
+    DynamicPrintConfig config = ramp_key_config();
+    DynamicPrintConfig ramp;
+    ramp.set_deserialize_strict({ { kind.transition_key, "ramp" } });
+    if (where == "process")
+        config.apply(ramp);
+    Print print;
+    Model model;
+    apply_parts_with_modifiers(print, model, config, { where == "part" ? ramp : DynamicPrintConfig() },
+                               { modifier_box(15., 25., ramp_key_modifier(kind, nullptr)) });
+    CHECK(ramp_bases(print, kind.base_field).empty());
+}
+
+// A height range changing the part's count keys the modifier's region per range, and the walls of both merge.
+TEST_CASE("A height range with its own count keys a modifier on a Ramp transition per range", "[Perimeters][WallRamp][ShellRamp]")
+{
+    const RampKind kind = GENERATE(wall_ramp_kind, top_shell_ramp_kind, bottom_shell_ramp_kind);
+    CAPTURE(kind.name);
+
+    Print print;
+    Model model;
+    slice_parts_with_modifiers(print, model, ramp_key_config(), { DynamicPrintConfig() }, { modifier_box(15., 25., ramp_key_modifier(kind, "ramp")) },
+                               [&kind](ModelObject &object) {
                                    DynamicPrintConfig range;
                                    // Every layer range must carry a layer_height (see layer_height_profile_from_ranges).
-                                   range.set_deserialize_strict({ { "wall_loops", 3 }, { "layer_height", 0.2 } });
+                                   range.set_deserialize_strict({ { kind.count_key, kind.base + 1 }, { "layer_height", 0.2 } });
                                    object.layer_config_ranges[{ 1., 2. }].assign_config(std::move(range));
                                });
-    CHECK(wall_ramp_base_loops(print) == std::vector<int>{ 2, 3 });
-    for (const double z : { 0.6, 1.6 }) {
-        CAPTURE(z);
-        const Layer *layer = layer_at(print, z);
-        REQUIRE(layer != nullptr);
-        CHECK_THAT(buried_wall_length(*layer), Catch::Matchers::WithinAbs(0., 0.5));
-    }
+    CHECK(ramp_bases(print, kind.base_field) == std::vector<int>{ kind.base, kind.base + 1 });
+    if (kind.base_field == &RampKey::wall_base)
+        for (const double z : { 0.6, 1.6 }) {
+            CAPTURE(z);
+            const Layer *layer = layer_at(print, z);
+            REQUIRE(layer != nullptr);
+            CHECK_THAT(buried_wall_length(*layer), Catch::Matchers::WithinAbs(0., 0.5));
+        }
 }
 
 // Fuzzy skin painting copies the modifier's region, key included, so the copy shares the walls like the original.
-TEST_CASE("A fuzzy skin painted copy of a modifier region with a ramped transition keeps its key", "[Perimeters][WallRamp]")
+TEST_CASE("A fuzzy skin painted copy of a modifier region on a Ramp transition keeps its key", "[Perimeters][WallRamp][ShellRamp]")
 {
-    DynamicPrintConfig config = wall_ramp_config("arachne");
+    const RampKind kind = GENERATE(wall_ramp_kind, top_shell_ramp_kind, bottom_shell_ramp_kind);
+    CAPTURE(kind.name);
+
+    DynamicPrintConfig config = ramp_key_config();
     config.set_deserialize_strict({ { "fuzzy_skin", "external" } });
     Print print;
     Model model;
-    slice_parts_with_modifiers(print, model, config, { -1 },
-                               { modifier_box(15., 25., wall_modifier_config({ { "wall_loops_transition", "ramp" } })) },
+    slice_parts_with_modifiers(print, model, config, { DynamicPrintConfig() }, { modifier_box(15., 25., ramp_key_modifier(kind, "ramp")) },
                                [](ModelObject &object) {
                                    ModelVolume     &part = *object.volumes.front();
                                    TriangleSelector selector(part.mesh());
@@ -2393,7 +2329,74 @@ TEST_CASE("A fuzzy skin painted copy of a modifier region with a ramped transiti
                                    part.fuzzy_skin_facets.set(selector);
                                });
     // The modifier's region and its fuzzy skin copy.
-    CHECK(wall_ramp_base_loops(print) == std::vector<int>{ 2, 2 });
+    CHECK(ramp_bases(print, kind.base_field) == std::vector<int>{ kind.base, kind.base });
+}
+
+// Hard is the transition of a modifier that sets neither key, a Ramp transition only acts set on a modifier, and the key
+// of a Ramp modifier changing no count leaves it as a modifier on Hard, so none of these changes a single command of
+// the G-code. Both shell projections run: discover_vertical_shells() at ensure_all, discover_horizontal_shells() otherwise.
+TEST_CASE("Without a modifier changing a count on a Ramp transition the G-code is that of a slice without the Ramp settings", "[Perimeters][WallRamp][ShellRamp]")
+{
+    const RampKind    kind                            = GENERATE(wall_ramp_kind, top_shell_ramp_kind, bottom_shell_ramp_kind);
+    const char       *wall_generator                  = GENERATE("classic", "arachne");
+    const char       *ensure_vertical_shell_thickness = GENERATE("ensure_all", "none");
+    const std::string case_name = GENERATE("modifiers on Hard", "Ramp set in the process and on the part", "Ramp modifier changing no count");
+    CAPTURE(kind.name, wall_generator, ensure_vertical_shell_thickness, case_name);
+
+    // Distinct wall speeds, so a change of a wall's role shows in the feed rates as well as in the role markers.
+    DynamicPrintConfig plain_config = ramp_key_config(wall_generator);
+    plain_config.set_deserialize_strict({ { "outer_wall_speed", "40" }, { "inner_wall_speed", "70" },
+                                          { "ensure_vertical_shell_thickness", ensure_vertical_shell_thickness } });
+    DynamicPrintConfig       keyed_config = plain_config;
+    std::vector<ModifierBox> plain_modifiers, keyed_modifiers;
+    auto modifier = [&kind](int count, std::initializer_list<ConfigBase::SetDeserializeItem> items) {
+        DynamicPrintConfig config;
+        if (count >= 0)
+            config.set_deserialize_strict({ { kind.count_key, count } });
+        config.set_deserialize_strict(items);
+        return config;
+    };
+    if (case_name == "modifiers on Hard") {
+        // One modifier adding to the count and one taking from it.
+        plain_modifiers = { modifier_box(15., 25., modifier(kind.base + 2, {})), modifier_box(-5., 5., modifier(1, {})) };
+        keyed_modifiers = { modifier_box(15., 25., modifier(kind.base + 2, { { kind.transition_key, "hard" }, { kind.taper_key, 5. } })),
+                            modifier_box(-5., 5., modifier(1, { { kind.transition_key, "hard" }, { kind.taper_key, 5. } })) };
+    } else if (case_name == "Ramp set in the process and on the part") {
+        keyed_config.set_deserialize_strict({ { kind.transition_key, "ramp" }, { kind.taper_key, 5. } });
+    } else {
+        // A modifier region of its own, which by itself splits the part's walls and fills, so that only the key differs.
+        plain_modifiers = { modifier_box(15., 25., modifier(-1, { { kind.taper_key, 5. } })) };
+        keyed_modifiers = { modifier_box(15., 25., modifier(-1, { { kind.taper_key, 5. }, { kind.transition_key, "ramp" } })) };
+    }
+    DynamicPrintConfig keyed_part;
+    if (case_name == "Ramp set in the process and on the part")
+        keyed_part.set_deserialize_strict({ { kind.transition_key, "ramp" } });
+
+    const std::string difference = gcode_difference(plain_config, plain_modifiers, keyed_config, keyed_part, keyed_modifiers);
+    CAPTURE(difference);
+    CHECK(difference.empty());
+}
+
+// One modifier putting both shells on the Ramp, with the part's shell thicknesses set.
+TEST_CASE("Without a modifier changing a count on both Ramp shell transitions the G-code is that of a slice without the Ramp settings", "[Perimeters][ShellRamp]")
+{
+    const char *wall_generator                  = GENERATE("classic", "arachne");
+    const char *ensure_vertical_shell_thickness = GENERATE("ensure_all", "none");
+    CAPTURE(wall_generator, ensure_vertical_shell_thickness);
+
+    DynamicPrintConfig config = ramp_key_config(wall_generator);
+    config.set_deserialize_strict({ { "top_shell_thickness", 0.4 }, { "bottom_shell_thickness", 0.2 },
+                                    { "outer_wall_speed", "40" }, { "inner_wall_speed", "70" },
+                                    { "ensure_vertical_shell_thickness", ensure_vertical_shell_thickness } });
+    // A modifier region of its own on both sides, which by itself splits the part's fills, so that only the key differs.
+    DynamicPrintConfig plain_modifier, keyed_modifier;
+    plain_modifier.set_deserialize_strict({ { "top_shell_ramp_taper_ratio", 5. }, { "bottom_shell_ramp_taper_ratio", 5. } });
+    keyed_modifier = plain_modifier;
+    keyed_modifier.set_deserialize_strict({ { "top_shell_layers_transition", "ramp" }, { "bottom_shell_layers_transition", "ramp" } });
+    const std::string difference = gcode_difference(config, { modifier_box(15., 25., plain_modifier) }, config, DynamicPrintConfig(),
+                                                    { modifier_box(15., 25., keyed_modifier) });
+    CAPTURE(difference);
+    CHECK(difference.empty());
 }
 
 namespace {
@@ -2489,38 +2492,6 @@ std::string overlapping_walls(const Layer &layer)
 
 } // namespace
 
-// The part has 2 walls and the modifier over x = 15..25 has 4. With a taper ratio of 5 the ramp runs 2 * 5 bead widths,
-// about 4.1mm at the 0.41mm spacing of 0.45mm walls 0.2mm high, out from the modifier's outline at x = 15, shifted by a
-// quarter of a drop spacing either way on alternate layers. The walls drop one at a time along it.
-TEST_CASE("A modifier with more walls and a ramped transition tapers the walls from its count to the part's", "[Perimeters][WallRamp]")
-{
-    const double print_z = GENERATE(1.0, 1.2);
-    CAPTURE(print_z);
-
-    Print print;
-    Model model;
-    part_with_wall_modifier(print, model, wall_ramp_config("arachne"),
-                            wall_modifier_config({ { "wall_loops_transition", "ramp" }, { "wall_ramp_taper_ratio", 5. } }));
-    const Layer *layer = layer_at(print, print_z);
-    REQUIRE(layer != nullptr);
-
-    // In the zone, and beyond the ramp.
-    CHECK(walls_across_side(*layer, 17.5) == 4);
-    CHECK(walls_across_side(*layer, 8.) == 2);
-    // From the zone outward the count never grows, and passes through 3.
-    std::vector<size_t> counts;
-    for (double x = 17.5; x >= 8.; x -= 0.1)
-        counts.emplace_back(walls_across_side(*layer, x));
-    CAPTURE(counts);
-    CHECK(std::is_sorted(counts.rbegin(), counts.rend()));
-    CHECK(std::find(counts.begin(), counts.end(), 3) != counts.end());
-    // The walls the count merges, 0.1mm apart, are not walls laid on top of each other.
-    const std::string overlapped = overlapping_walls(*layer);
-    CAPTURE(overlapped);
-    CHECK(overlapped.empty());
-    CHECK(perimeter_warnings(print).empty());
-}
-
 // Walls the band does not support yet keep the stock walls, which the object reports rather than leaving silent.
 TEST_CASE("An island in a ramp zone that takes alternating extra walls keeps the stock walls and warns", "[Perimeters][WallRamp]")
 {
@@ -2554,7 +2525,7 @@ TEST_CASE("The ramp walls are kept in the zone where only one wall on top surfac
         ledge_config.set_deserialize_strict({ { "only_one_wall_top", one_wall_top } });
         Print ledge_print;
         Model ledge_model;
-        slice_parts_with_modifiers(ledge_print, ledge_model, ledge_config, { -1 },
+        slice_parts_with_modifiers(ledge_print, ledge_model, ledge_config, wall_parts({ -1 }),
                                    { modifier_box(15., 25., wall_modifier_config({ { "wall_loops_transition", "ramp" }, { "wall_ramp_taper_ratio", 5. } })) },
                                    [](ModelObject &object) {
                                        TriangleMesh slab = make_cube(8., 20., 1.);
@@ -2639,7 +2610,7 @@ TEST_CASE("A modifier with a ramped transition whose base wall count differs bet
 {
     Print print;
     Model model;
-    slice_parts_with_modifiers(print, model, wall_ramp_config("arachne"), { -1 },
+    slice_parts_with_modifiers(print, model, wall_ramp_config("arachne"), wall_parts({ -1 }),
                                { modifier_box(15., 25., wall_modifier_config({ { "wall_loops_transition", "ramp" }, { "wall_ramp_taper_ratio", 5. } })) },
                                [](ModelObject &object) {
                                    DynamicPrintConfig range;
@@ -2782,7 +2753,7 @@ TEST_CASE("The infill overlaps the walls of a ramp band as it does stock walls o
 
     Print stock_print, ramp_print;
     Model stock_model, ramp_model;
-    slice_parts_with_modifiers(stock_print, stock_model, config, { 2 }, {});
+    slice_parts_with_modifiers(stock_print, stock_model, config, wall_parts({ 2 }), {});
     part_with_wall_modifier(ramp_print, ramp_model, config,
                             wall_modifier_config({ { "wall_loops", 2 }, { "wall_loops_transition", "ramp" }, { "wall_ramp_taper_ratio", 5. } }));
     const Layer *stock = layer_at(stock_print, ramp_layer_z);
@@ -3035,25 +3006,6 @@ std::vector<Polygons> footprints(const std::vector<WallPath> &paths)
     return out;
 }
 
-// The walls Arachne laid, extruded as the perimeter generator extrudes them, see traverse_extrusions().
-std::vector<WallPath> wall_paths(const std::vector<Arachne::VariableWidthLines> &lines, double layer_height)
-{
-    const Flow            flow(float(ramp_wall_width), float(layer_height), 0.4f);
-    std::vector<WallPath> out;
-    size_t                wall = 0;
-    for (const Arachne::VariableWidthLines &inset : lines)
-        for (Arachne::ExtrusionLine line : inset) {
-            if (line.is_closed && line.junctions.size() > 2 && line.junctions.front().p != line.junctions.back().p)
-                line.junctions.push_back(line.junctions.front());
-            ExtrusionPaths paths;
-            extrusion_paths_append(paths, line, erPerimeter, flow);
-            for (const ExtrusionPath &path : paths)
-                out.push_back({ path.polyline.to_polyline(), path.width, path.width - path.height * (1. - 0.25 * M_PI), path.mm3_per_mm, false, wall });
-            ++ wall;
-        }
-    return out;
-}
-
 // The area in mm^2 the walls cover more than once: the sum of their footprints minus the footprint of all of them.
 double overlap_area(const std::vector<Polygons> &walls)
 {
@@ -3124,92 +3076,41 @@ double distance_to_edge(const Point &point, const ExPolygons &area)
     return unscaled<double>(best);
 }
 
-// The G-code's lines that are not comments, and the comments that mark the extrusion role. The other comments carry
-// the header's time stamp and version, and the config block, which lists the process's Ramp settings.
-std::vector<std::string> gcode_commands(const std::string &gcode)
-{
-    std::vector<std::string> out;
-    std::istringstream       in(gcode);
-    std::string              line;
-    while (std::getline(in, line))
-        if (! line.empty() && (line.front() != ';' || boost::starts_with(line, ";TYPE:") || boost::starts_with(line, "; FEATURE:")))
-            out.push_back(line);
-    return out;
-}
-
-// The first command two G-codes differ at, empty if they are the same.
-std::string first_difference(const std::vector<std::string> &a, const std::vector<std::string> &b)
-{
-    for (size_t i = 0; i < std::min(a.size(), b.size()); ++ i)
-        if (a[i] != b[i])
-            return "command " + std::to_string(i) + ": " + a[i] + " | " + b[i];
-    return a.size() == b.size() ? std::string() : "lengths " + std::to_string(a.size()) + " | " + std::to_string(b.size());
-}
-
 } // namespace
 
-// Hard is the transition of a modifier that sets neither key, and the Ramp transition only acts set on a modifier, so
-// neither changes a single command of the G-code.
-TEST_CASE("Without a modifier on the Ramp transition the G-code is that of a slice without the Ramp settings", "[Perimeters][WallRamp]")
+// The modifier over x = 15..25 has 4 walls over the part's 2, or 2 over the part's 4. With a taper ratio of 5 the ramp
+// runs 2 * 5 bead widths, about 4.1mm at the 0.41mm spacing of 0.45mm walls 0.2mm high, out from the modifier's outline
+// at x = 15, shifted by a quarter of a drop spacing either way on alternate layers. The walls drop or come back one at
+// a time along it.
+TEST_CASE("A modifier with a ramped transition tapers the walls from its count to the part's", "[Perimeters][WallRamp]")
 {
-    const char       *wall_generator = GENERATE("classic", "arachne");
-    const std::string case_name      = GENERATE("modifiers on Hard", "Ramp set in the process and on the part");
-    CAPTURE(wall_generator, case_name);
-
-    // Distinct wall speeds, so a change of a wall's role shows in the feed rates as well as in the role markers.
-    DynamicPrintConfig plain_config = wall_ramp_config(wall_generator);
-    plain_config.set_deserialize_strict({ { "outer_wall_speed", "40" }, { "inner_wall_speed", "70" } });
-    DynamicPrintConfig       keyed_config = plain_config;
-    std::vector<ModifierBox> plain_modifiers, keyed_modifiers;
-    if (case_name == "modifiers on Hard") {
-        // One modifier adding walls and one removing them.
-        plain_modifiers = { modifier_box(15., 25., wall_modifier_config({})), modifier_box(-5., 5., wall_modifier_config({ { "wall_loops", 1 } })) };
-        keyed_modifiers = { modifier_box(15., 25., wall_modifier_config({ { "wall_loops_transition", "hard" }, { "wall_ramp_taper_ratio", 5. } })),
-                            modifier_box(-5., 5., wall_modifier_config({ { "wall_loops", 1 }, { "wall_loops_transition", "hard" },
-                                                                         { "wall_ramp_taper_ratio", 5. } })) };
-    } else
-        keyed_config.set_deserialize_strict({ { "wall_loops_transition", "ramp" }, { "wall_ramp_taper_ratio", 5. } });
-
-    Print plain_print, keyed_print;
-    Model plain_model, keyed_model;
-    slice_parts_with_modifiers(plain_print, plain_model, plain_config, { -1 }, plain_modifiers);
-    slice_parts_with_modifiers(keyed_print, keyed_model, keyed_config, { -1 }, keyed_modifiers, [&case_name](ModelObject &object) {
-        if (case_name != "modifiers on Hard")
-            object.volumes.front()->config.set_key_value("wall_loops_transition", new ConfigOptionEnum<CountTransition>(CountTransition::Ramp));
-    });
-    const std::vector<std::string> plain = gcode_commands(gcode(plain_print));
-    const std::vector<std::string> keyed = gcode_commands(gcode(keyed_print));
-    REQUIRE(plain.size() > 1000);
-    const std::string difference = first_difference(plain, keyed);
-    CAPTURE(difference);
-    CHECK(difference.empty());
-}
-
-// The part has 4 walls and the modifier over x = 15..25 has 2. The ramp runs 2 * 5 bead widths, about 4.1mm, out from
-// the modifier's outline at x = 15, shifted by up to 0.5mm by the brick bond, and the walls come back one at a time
-// along it.
-TEST_CASE("A modifier with fewer walls and a ramped transition tapers the walls from the part's count to its own", "[Perimeters][WallRamp]")
-{
-    const double print_z = GENERATE(1.0, 1.2);
-    CAPTURE(print_z);
+    struct Variant { const char *name; int part_wall_loops; int modifier_wall_loops; };
+    const Variant variant = GENERATE(Variant{ "more walls", 2, 4 }, Variant{ "fewer walls", 4, 2 });
+    const double  print_z = GENERATE(1.0, 1.2);
+    CAPTURE(variant.name, print_z);
 
     Print print;
     Model model;
-    part_with_wall_modifier(print, model, wall_band_config(4),
-                            wall_modifier_config({ { "wall_loops", 2 }, { "wall_loops_transition", "ramp" }, { "wall_ramp_taper_ratio", ramp_taper_ratio } }));
+    part_with_wall_modifier(print, model, wall_band_config(variant.part_wall_loops),
+                            wall_modifier_config({ { "wall_loops", variant.modifier_wall_loops }, { "wall_loops_transition", "ramp" },
+                                                   { "wall_ramp_taper_ratio", ramp_taper_ratio } }));
     const Layer *layer = layer_at(print, print_z);
     REQUIRE(layer != nullptr);
 
     // In the zone, and beyond the ramp.
-    CHECK(walls_across_side(*layer, 17.5) == 2);
-    CHECK(walls_across_side(*layer, 8.) == 4);
-    // From the zone outward the count never shrinks, and passes through 3.
+    CHECK(walls_across_side(*layer, 17.5) == size_t(variant.modifier_wall_loops));
+    CHECK(walls_across_side(*layer, 8.) == size_t(variant.part_wall_loops));
+    // From the zone outward the count only moves towards the part's, and passes through 3.
     std::vector<size_t> counts;
     for (double x = 17.5; x >= 8.; x -= 0.1)
         counts.emplace_back(walls_across_side(*layer, x));
     CAPTURE(counts);
-    CHECK(std::is_sorted(counts.begin(), counts.end()));
+    if (variant.modifier_wall_loops > variant.part_wall_loops)
+        CHECK(std::is_sorted(counts.rbegin(), counts.rend()));
+    else
+        CHECK(std::is_sorted(counts.begin(), counts.end()));
     CHECK(std::find(counts.begin(), counts.end(), 3) != counts.end());
+    // The walls the count merges, 0.1mm apart, are not walls laid on top of each other.
     const std::string overlapped = overlapping_walls(*layer);
     CAPTURE(overlapped);
     CHECK(overlapped.empty());
@@ -3229,7 +3130,7 @@ TEST_CASE("A modifier without walls and with a ramped transition ends the walls 
     Model model, stock_model;
     part_with_wall_modifier(print, model, config,
                             wall_modifier_config({ { "wall_loops", 0 }, { "wall_loops_transition", "ramp" }, { "wall_ramp_taper_ratio", ramp_taper_ratio } }));
-    slice_parts_with_modifiers(stock_print, stock_model, config, { -1 }, {});
+    slice_parts_with_modifiers(stock_print, stock_model, config, wall_parts({ -1 }), {});
     const Layer *layer = layer_at(print, print_z);
     const Layer *stock = layer_at(stock_print, print_z);
     REQUIRE(layer != nullptr);
@@ -3280,7 +3181,7 @@ TEST_CASE("Where a reinforcing zone overlaps a thinning one the thicker walls wi
 
     Print print;
     Model model;
-    slice_parts_with_modifiers(print, model, wall_band_config(), { -1 },
+    slice_parts_with_modifiers(print, model, wall_band_config(), wall_parts({ -1 }),
                                { modifier_box(15., 25., wall_modifier_config({ { "wall_loops_transition", "ramp" }, { "wall_ramp_taper_ratio", ramp_taper_ratio } })),
                                  modifier_box(5., 16.5, wall_modifier_config({ { "wall_loops", 1 }, { "wall_loops_transition", "ramp" },
                                                                               { "wall_ramp_taper_ratio", ramp_taper_ratio } })) });
@@ -3386,59 +3287,28 @@ TEST_CASE("The beads of a ramp band cover at least 98% of it", "[Perimeters][Wal
     CHECK(covered >= 0.98 * band_area);
 }
 
-namespace {
-
-// The overlap of the beads of the ramp band at print_z, and of stock Arachne's beads on the same band. The band's
-// outline is walled with the 4 walls of the zone plus one, as wall_band_paths() asks for. WallToolPaths keeps a
-// reference to the outline, hence the copy that outlives it.
-std::pair<double, double> ramp_and_stock_overlap(double print_z)
+// The band's beads lay some of it twice, more than stock Arachne run with the region's own parameters on the same band,
+// a known defect tracked in rblumen/OrcaSlicer#29: Arachne with the band's raised transition angle and distribution
+// count of 1 accounts for part of it, and number_wall_band_insets() splitting the lines by depth for the rest; the
+// overlap gathers at the drops and along the inner wall of the 2 wall stretch. Until it is fixed, the overlap is pinned
+// to its measured 0.60mm^2 at z 1.0 and 0.56mm^2 at z 1.2, so that it does not grow. A footprint is as wide as the bead's
+// spacing.
+TEST_CASE("The beads of a ramp band overlap no more than the known excess over stock Arachne", "[Perimeters][WallRamp]")
 {
-    const DynamicPrintConfig config = wall_band_config();
+    const double print_z = GENERATE(1.0, 1.2);
+    CAPTURE(print_z);
+
     Print print;
     Model model;
-    part_with_wall_modifier(print, model, config, wall_ramp_modifier_config());
+    part_with_wall_modifier(print, model, wall_band_config(), wall_ramp_modifier_config());
     const Layer *layer = layer_at(print, print_z);
     REQUIRE(layer != nullptr);
     REQUIRE(walls_across_side(*layer, 17.5) == 4);
     // The band, not the hard step, which walls the modifier's outline.
     REQUIRE_THAT(buried_wall_length(*layer), Catch::Matchers::WithinAbs(0., 0.5));
 
-    const Polygons         outline = to_polygons(ramp_band(*layer));
-    const double           layer_height = config.opt_float("layer_height");
-    Arachne::WallToolPaths stock(outline, scaled<coord_t>(ramp_wall_spacing), scaled<coord_t>(ramp_wall_spacing), 5, 0, layer_height,
-                                 arachne_params(config, layer->id()));
-    return { overlap_area(footprints(wall_paths(*layer))), overlap_area(footprints(wall_paths(stock.getToolPaths(), layer_height))) };
-}
-
-} // namespace
-
-// The band's beads lay no more of it twice than stock Arachne, run with the region's own parameters on the same band
-// and extruded the same way. A footprint is as wide as the bead's spacing.
-// Known defect, tracked in rblumen/OrcaSlicer#29, hence [!shouldfail]: on this fixture the band's beads overlap by
-// about 0.6mm^2 where stock Arachne's overlap by about 0.16mm^2. Arachne with the band's raised transition angle and
-// distribution count of 1 accounts for about 0.37mm^2 of it, and number_wall_band_insets() splitting the lines by
-// depth for the rest; the overlap gathers at the drops and along the inner wall of the 2 wall stretch. The test errors
-// once the engine is fixed, and the tag goes then. A [!shouldfail] test passes on any failed assertion, so the test
-// below keeps the defect from growing until then.
-TEST_CASE("The beads of a ramp band overlap no more than stock Arachne's beads on the same band", "[Perimeters][WallRamp][!shouldfail]")
-{
-    const double print_z = GENERATE(1.0, 1.2);
-    CAPTURE(print_z);
-
-    const auto [ramp_overlap, stock_overlap] = ramp_and_stock_overlap(print_z);
-    CAPTURE(ramp_overlap, stock_overlap);
-    CHECK(ramp_overlap <= stock_overlap + 0.05);
-}
-
-// The ceiling the known excess of the test above is pinned to until rblumen/OrcaSlicer#29 is fixed: measured 0.60mm^2
-// at z 1.0 and 0.56mm^2 at z 1.2.
-TEST_CASE("The beads of a ramp band overlap no more than the known excess over stock Arachne", "[Perimeters][WallRamp]")
-{
-    const double print_z = GENERATE(1.0, 1.2);
-    CAPTURE(print_z);
-
-    const auto [ramp_overlap, stock_overlap] = ramp_and_stock_overlap(print_z);
-    CAPTURE(ramp_overlap, stock_overlap);
+    const double ramp_overlap = overlap_area(footprints(wall_paths(*layer)));
+    CAPTURE(ramp_overlap);
     CHECK(ramp_overlap <= 0.65);
 }
 
