@@ -2632,6 +2632,15 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
             return { Slic3r::format(_u8L("Object %1% has a modifier with a tapered wall, which can't be used with Spiral vase mode."),
                                     model_object->name),
                      model_object, "wall_thickness_transition" };
+        // Orca: Spiral vase mode prints no top shell and a fixed bottom, so a tapered shell is an error too.
+        for (const bool top : { true, false })
+            if (spiral && std::any_of(model_object->volumes.begin(), model_object->volumes.end(),
+                                      [top](const ModelVolume *volume) { return is_shell_taper_modifier(*volume, top); }))
+                // TRN: %1% is the name of an object. A tapered shell is the value "Tapered shell" of the setting "Top shell transition" or
+                // "Bottom shell transition".
+                return { Slic3r::format(_u8L("Object %1% has a modifier with a tapered shell, which can't be used with Spiral vase mode."),
+                                        model_object->name),
+                         model_object, top ? "top_shell_transition" : "bottom_shell_transition" };
     }
 
     if (this->has_spiral_mode()) {

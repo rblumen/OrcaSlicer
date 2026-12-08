@@ -39,6 +39,7 @@
 #include <cstddef>
 #include <cmath>
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <memory>
 #include <map>
@@ -139,7 +140,8 @@ enum class SlicingPipelineStepPlugin {
 
 // Orca: Keys the region of a modifier that shares the walls of its part over a taper to those walls, so that modifier
 // regions with the same config over parents with different wall counts are kept apart. Other regions have the default key,
-// unless they are nested in such a region.
+// unless they are nested in such a region. The region of a modifier with a tapered top or bottom shell is keyed to the shell
+// of the region it modifies in the same way, see decide_shell_tapers() in PrintApply.cpp.
 struct TaperKey
 {
     // Wall count of the region the modifier modifies, which its wall count changes from over the taper. -1 if none.
@@ -153,8 +155,18 @@ struct TaperKey
     // so the region may differ from the part in them.
     bool                       only_one_wall_top { false };
     ConfigOptionFloatOrPercent min_width_top_surface { 0., false };
+    // Top shell layers and thickness of the region the modifier modifies, which its top shell returns to over the taper.
+    // top_base_layers is -1 if the top shell is not tapered. The same for the bottom shell.
+    int    top_base_layers { -1 };
+    double top_base_thickness { 0. };
+    int    bottom_base_layers { -1 };
+    double bottom_base_thickness { 0. };
 
-    auto tied() const { return std::make_tuple(wall_base, wall_root, apart, only_one_wall_top, min_width_top_surface.value, min_width_top_surface.percent); }
+    auto tied() const
+    {
+        return std::make_tuple(wall_base, wall_root, apart, only_one_wall_top, min_width_top_surface.value, min_width_top_surface.percent,
+                               top_base_layers, top_base_thickness, bottom_base_layers, bottom_base_thickness);
+    }
     bool operator==(const TaperKey &rhs) const { return this->tied() == rhs.tied(); }
     bool operator!=(const TaperKey &rhs) const { return ! (*this == rhs); }
     bool operator<(const TaperKey &rhs) const { return this->tied() < rhs.tied(); }
@@ -171,6 +183,36 @@ enum class TaperFallback
     WallSettings,
     HeightRanges,
 };
+
+// Orca: Why a modifier with a tapered top or bottom shell keeps the step on that side instead.
+enum class ShellTaperFallback
+{
+    None,
+    ZeroTaperRatio,
+    HeightRanges,
+};
+
+// Orca: The shell layers and thicknesses a region's shells are built with where no shell taper decides, see
+// PrintRegion::shell_default_counts().
+struct ShellCounts
+{
+    int    top_layers { 0 };
+    double top_thickness { 0. };
+    int    bottom_layers { 0 };
+    double bottom_thickness { 0. };
+};
+
+// Orca: whether the shell transitions are active. Spiral vase mode prints no top shell and a fixed bottom, so a modifier with a
+// tapered shell is keyed to the shell of its parent only when this holds. Both wall generators work.
+inline bool shell_taper_active(const PrintConfig &print_config) { return ! print_config.spiral_mode.value; }
+
+// Orca: whether the volume is a modifier whose top (bottom) shell is tapered: it sets the shell transition to Tapered shell itself,
+// or leaves it at Match walls and sets the wall thickness transition to Taper itself. Like the wall thickness transition, the
+// shell transitions are not inherited from the process, the object, a layer range or an enclosing modifier.
+bool is_shell_taper_modifier(const ModelVolume &volume, bool top);
+// Orca: The taper ratio of the top (bottom) shell of such a modifier, from its region config: Wall transition taper ratio with
+// Match walls.
+double shell_taper_ratio(const ModelVolume &volume, const PrintRegionConfig &config, bool top);
 
 // Orca: whether the Taper wall thickness transition is active for an object. Only Arachne walls follow the taper, and spiral
 // vase mode builds no taper band, so a modifier set to Taper is keyed (merged into its part's walls) only when this holds.
@@ -220,6 +262,26 @@ public:
     // Orca: Only one wall on top surfaces and its threshold of the walls this region shares, as wall_group_loops().
     bool                        wall_group_only_one_wall_top() const throw() { return this->shares_part_walls() ? m_taper_key.only_one_wall_top : m_config.only_one_wall_top.value; }
     const ConfigOptionFloatOrPercent& wall_group_min_width_top_surface() const throw() { return this->shares_part_walls() ? m_taper_key.min_width_top_surface : m_config.min_width_top_surface; }
+    // Orca: Whether the top (bottom) shell of this modifier region tapers to the shell of the region it modifies.
+    bool                        has_top_shell_taper() const throw() { return m_taper_key.top_base_layers >= 0; }
+    bool                        has_bottom_shell_taper() const throw() { return m_taper_key.bottom_base_layers >= 0; }
+    bool                        has_shell_taper() const throw() { return this->has_top_shell_taper() || this->has_bottom_shell_taper(); }
+    // Orca: The shell this region's shells are built with where no shell taper decides: for a tapered shell, that of the region
+    // the modifier modifies, so that the depth changes only where the taper says so; otherwise the region's own.
+    ShellCounts                 shell_default_counts() const throw()
+    {
+        ShellCounts counts { m_config.top_shell_layers.value, m_config.top_shell_thickness.value, m_config.bottom_shell_layers.value,
+                             m_config.bottom_shell_thickness.value };
+        if (this->has_top_shell_taper()) {
+            counts.top_layers    = m_taper_key.top_base_layers;
+            counts.top_thickness = m_taper_key.top_base_thickness;
+        }
+        if (this->has_bottom_shell_taper()) {
+            counts.bottom_layers    = m_taper_key.bottom_base_layers;
+            counts.bottom_thickness = m_taper_key.bottom_base_thickness;
+        }
+        return counts;
+    }
 	// 1-based extruder identifier for this region and role.
 	unsigned int 				extruder(FlowRole role) const;
     Flow                        flow(const PrintObject &object, FlowRole role, double layer_height, bool first_layer = false) const;
@@ -351,6 +413,8 @@ public:
         const VolumeRegion  *prev_same_region { nullptr };
         // Orca: Why the modifier, set to the Taper transition, uses the Default transition over its parent.
         TaperFallback        taper_fallback { TaperFallback::None };
+        // Orca: Why the modifier, with a tapered top (index 0) or bottom (index 1) shell, keeps the step on that side over its parent.
+        std::array<ShellTaperFallback, 2> shell_fallback { ShellTaperFallback::None, ShellTaperFallback::None };
     };
 
     struct PaintedRegion

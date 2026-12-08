@@ -832,6 +832,23 @@ bool is_taper_modifier(const ModelVolume &volume)
     return transition != nullptr && transition->getInt() == int(WallThicknessTransition::Taper);
 }
 
+bool is_shell_taper_modifier(const ModelVolume &volume, bool top)
+{
+    if (! volume.is_modifier())
+        return false;
+    const ConfigOption *transition = volume.config.option(top ? "top_shell_transition" : "bottom_shell_transition");
+    const int           value      = transition != nullptr ? transition->getInt() : int(ShellTransition::MatchWalls);
+    return value == int(ShellTransition::Taper) || (value == int(ShellTransition::MatchWalls) && is_taper_modifier(volume));
+}
+
+double shell_taper_ratio(const ModelVolume &volume, const PrintRegionConfig &config, bool top)
+{
+    const ConfigOption *transition = volume.config.option(top ? "top_shell_transition" : "bottom_shell_transition");
+    if (transition == nullptr || transition->getInt() == int(ShellTransition::MatchWalls))
+        return config.wall_transition_taper_ratio.value;
+    return top ? config.top_shell_transition_taper_ratio.value : config.bottom_shell_transition_taper_ratio.value;
+}
+
 bool alternates_extra_wall(const PrintRegionConfig &config)
 {
     return config.alternate_extra_wall && config.sparse_infill_density.value > 0;
@@ -866,6 +883,7 @@ struct ModifierRegion
     PrintRegionConfig                      config;
     TaperKey                               key {};
     TaperFallback                          fallback { TaperFallback::None };
+    std::array<ShellTaperFallback, 2>      shell_fallback { ShellTaperFallback::None, ShellTaperFallback::None };
 
     const PrintRegion& parent_region() const { return *layer_range->volume_regions[parent].region; }
     // Whether the modifier changes the wall count of its parent or of the walls it would share.
@@ -954,6 +972,63 @@ static void decide_tapers(const Print &print, const ModelVolume &modifier, bool 
                 if (region->changes_walls())
                     region->fallback = fallback;
             }
+    }
+}
+
+// Orca: The shell parts of the taper keys of all regions of one modifier, after decide_tapers(). A shell is tapered on the
+// regions whose shell layers or thickness differ from their parent's, and keyed to the parent's, which the region uses where no
+// taper decides, see PrintRegion::shell_default_counts(). Unlike the wall taper, the shell taper needs no shared walls, so it
+// works whatever decide_tapers() decided, and with both wall generators.
+//
+// The zone spans the object's whole height, so the modifier tapers the shell of a part only if it does so the same way in every
+// height range it modifies the part in. Otherwise its regions over that part keep the step on that side, and
+// ModifierRegion::shell_fallback says why.
+static void decide_shell_tapers(const Print &print, const ModelVolume &modifier, std::vector<ModifierRegion> &regions)
+{
+    if (! shell_taper_active(print.config()))
+        return;
+    for (const bool top : { true, false }) {
+        if (! is_shell_taper_modifier(modifier, top))
+            continue;
+        const size_t side = top ? 0 : 1;
+        // By part: the base and own shell layers and thickness and the taper ratio of the tapered regions in each height range.
+        using Zone = std::tuple<int, double, int, double, double>;
+        std::map<const ModelVolume*, std::map<const PrintObjectRegions::LayerRangeRegions*, std::vector<Zone>>> zones;
+        std::map<const ModelVolume*, std::vector<ModifierRegion*>>                                             by_part;
+        for (ModifierRegion &region : regions) {
+            const PrintObjectRegions::LayerRangeRegions &range  = *region.layer_range;
+            const PrintRegionConfig                     &parent = region.parent_region().config();
+            const PrintRegionConfig                     &own    = region.config;
+            const ModelVolume                           *part   = range.volume_regions[range.part_of(region.parent)].model_volume;
+            std::vector<Zone>                           &zone   = zones[part][&range];
+            // A minimum thickness counts only with shell layers, as in the stock shell projection.
+            const int    base_layers    = top ? parent.top_shell_layers.value : parent.bottom_shell_layers.value;
+            const double base_thickness = base_layers > 0 ? (top ? parent.top_shell_thickness.value : parent.bottom_shell_thickness.value) : 0.;
+            const int    layers         = top ? own.top_shell_layers.value : own.bottom_shell_layers.value;
+            const double thickness      = layers > 0 ? (top ? own.top_shell_thickness.value : own.bottom_shell_thickness.value) : 0.;
+            if (layers == base_layers && thickness == base_thickness)
+                continue;
+            const double taper_ratio = shell_taper_ratio(modifier, own, top);
+            if (! (taper_ratio > 0.)) {
+                region.shell_fallback[side] = ShellTaperFallback::ZeroTaperRatio;
+                continue;
+            }
+            (top ? region.key.top_base_layers : region.key.bottom_base_layers)       = base_layers;
+            (top ? region.key.top_base_thickness : region.key.bottom_base_thickness) = base_thickness;
+            zone.emplace_back(base_layers, base_thickness, layers, thickness, taper_ratio);
+            by_part[part].emplace_back(&region);
+        }
+        for (auto &[part, ranges] : zones) {
+            for (auto &[range, zone] : ranges)
+                std::sort(zone.begin(), zone.end());
+            if (std::all_of(ranges.begin(), ranges.end(), [&ranges](const auto &range) { return range.second == ranges.begin()->second; }))
+                continue;
+            for (ModifierRegion *region : by_part[part]) {
+                (top ? region->key.top_base_layers : region->key.bottom_base_layers)       = -1;
+                (top ? region->key.top_base_thickness : region->key.bottom_base_thickness) = 0.;
+                region->shell_fallback[side] = ShellTaperFallback::HeightRanges;
+            }
+        }
     }
 }
 
@@ -1068,7 +1143,8 @@ bool verify_update_print_object_regions(
                             if (! update_key(*region.region, {}, false))
                                 return false;
                         } else if (const PrintRegion &parent = *layer_range.volume_regions[region.parent].region; region.region != &parent) {
-                            if (region.region->config() == parent.config() && (parent.has_wall_taper() || (wall_taper_enabled && is_taper_modifier(*volume))))
+                            if (region.region->config() == parent.config() &&
+                                (parent.has_wall_taper() || parent.has_shell_taper() || (wall_taper_enabled && is_taper_modifier(*volume))))
                                 // The modifier no longer overrides its parent, so it has the parent's key, which its own region does not get.
                                 // We need to reslice. Regions with the same key are verified below.
                                 return false;
@@ -1077,11 +1153,14 @@ bool verify_update_print_object_regions(
                         }
                     }
             decide_tapers(print, *volume, wall_taper_enabled, modifier_regions);
+            decide_shell_tapers(print, *volume, modifier_regions);
             for (size_t i = 0; i < volume_regions.size(); ++ i) {
                 PrintObjectRegions::VolumeRegion &region = *volume_regions[i];
-                if (! update_key(*region.region, modifier_regions[i].key, region.taper_fallback != modifier_regions[i].fallback))
+                if (! update_key(*region.region, modifier_regions[i].key,
+                                 region.taper_fallback != modifier_regions[i].fallback || region.shell_fallback != modifier_regions[i].shell_fallback))
                     return false;
                 region.taper_fallback = modifier_regions[i].fallback;
+                region.shell_fallback = modifier_regions[i].shell_fallback;
             }
         }
     }
@@ -1412,9 +1491,11 @@ static PrintObjectRegions* generate_print_object_regions(
                     }
                 }
             decide_tapers(print, volume, wall_taper_enabled, modifier_regions);
+            decide_shell_tapers(print, volume, modifier_regions);
             for (ModifierRegion &region : modifier_regions)
                 region.layer_range->volume_regions.push_back({ &volume, region.parent, get_create_region(std::move(region.config), ObjectID(), region.key),
-                                                               find_volume_extents(*region.layer_range, volume), nullptr, region.fallback });
+                                                               find_volume_extents(*region.layer_range, volume), nullptr, region.fallback,
+                                                               region.shell_fallback });
             }
     }
 

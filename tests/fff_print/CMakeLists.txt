@@ -27,6 +27,7 @@ add_executable(${_TEST_NAME}_tests
 	test_multimaterial_segmentation.cpp
 	test_painted_modifier.cpp
 	test_perimeters.cpp
+	test_shells.cpp
 	# Seam geometry and pipeline regressions share the existing Print fixtures.
 	test_precise_seam.cpp
 	test_print.cpp

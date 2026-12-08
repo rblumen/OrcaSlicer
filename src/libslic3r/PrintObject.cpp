@@ -584,6 +584,35 @@ static std::string taper_fallback_warning(TaperFallback fallback, const std::str
     return {};
 }
 
+// Orca: The warning about a modifier with a tapered top or bottom shell that keeps the step on that side instead.
+static std::string shell_taper_fallback_warning(ShellTaperFallback fallback, bool top, const std::string &modifier, const std::string &object)
+{
+    switch (fallback) {
+    case ShellTaperFallback::ZeroTaperRatio:
+        return top ?
+            // TRN: %1% is the name of a modifier, %2% the name of an object. A tapered shell is the value "Tapered shell" of the setting "Top shell
+            // transition", or its value "Match walls" with a tapered wall.
+            Slic3r::format(_u8L("Modifier %1% of object %2% keeps the step of its top shell: a tapered shell needs a taper ratio above 0."),
+                           modifier, object) :
+            // TRN: %1% is the name of a modifier, %2% the name of an object. A tapered shell is the value "Tapered shell" of the setting "Bottom
+            // shell transition", or its value "Match walls" with a tapered wall.
+            Slic3r::format(_u8L("Modifier %1% of object %2% keeps the step of its bottom shell: a tapered shell needs a taper ratio above 0."),
+                           modifier, object);
+    case ShellTaperFallback::HeightRanges:
+        return top ?
+            // TRN: %1% is the name of a modifier, %2% the name of an object. A tapered shell is the value "Tapered shell" of the setting "Top shell
+            // transition", or its value "Match walls" with a tapered wall.
+            Slic3r::format(_u8L("Modifier %1% of object %2% keeps the step of its top shell: a tapered shell needs the same top shell "
+                                "settings in every height range."), modifier, object) :
+            // TRN: %1% is the name of a modifier, %2% the name of an object. A tapered shell is the value "Tapered shell" of the setting "Bottom
+            // shell transition", or its value "Match walls" with a tapered wall.
+            Slic3r::format(_u8L("Modifier %1% of object %2% keeps the step of its bottom shell: a tapered shell needs the same bottom shell "
+                                "settings in every height range."), modifier, object);
+    case ShellTaperFallback::None: break;
+    }
+    return {};
+}
+
 // 1) Merges typed region slices into stInternal type.
 // 2) Increases an "extra perimeters" counter at region slices where needed.
 // 3) Generates perimeters, gap fills and fill regions (fill regions of type stInternal).
@@ -743,6 +772,15 @@ void PrintObject::prepare_infill()
     // by the cummulative area of the previous $layerm->fill_surfaces.
     this->detect_surfaces_type();
     m_print->throw_if_canceled();
+
+    // Orca: Warn about modifiers with a tapered top or bottom shell that keep the step instead, see decide_shell_tapers() in PrintApply.cpp.
+    for (const PrintObjectRegions::LayerRangeRegions &layer_range : m_shared_regions->layer_ranges)
+        for (const PrintObjectRegions::VolumeRegion &volume_region : layer_range.volume_regions)
+            for (const bool top : { true, false })
+                if (const ShellTaperFallback fallback = volume_region.shell_fallback[top ? 0 : 1];
+                    fallback != ShellTaperFallback::None && region_has_slices(m_layers, volume_region.region->print_object_region_id()))
+                    this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL,
+                        shell_taper_fallback_warning(fallback, top, volume_region.model_volume->name, this->model_object()->name));
 
     // Decide what surfaces are to be filled.
     // Here the stTop / stBottomBridge / stBottom infill is turned to just stInternal if zero top / bottom infill layers are configured.
