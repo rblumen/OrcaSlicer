@@ -241,6 +241,50 @@ ModifierBox top_taper_modifier(std::initializer_list<ConfigBase::SetDeserializeI
     return { 25., 35., z0, 7., config };
 }
 
+// A w x d x h plate with a rectangular bore through it over x = bx0..bx1, y = by0..by1, as one closed mesh.
+TriangleMesh plate_with_bore(float w, float d, float h, float bx0, float bx1, float by0, float by1)
+{
+    indexed_triangle_set its;
+    // The outer corners, then the bore's, counter-clockwise from above, at z = 0 and then at z = h.
+    const float xy[8][2] = { { 0.f, 0.f }, { w, 0.f }, { w, d }, { 0.f, d }, { bx0, by0 }, { bx1, by0 }, { bx1, by1 }, { bx0, by1 } };
+    for (const float z : { 0.f, h })
+        for (const auto &p : xy)
+            its.vertices.emplace_back(p[0], p[1], z);
+    const auto outer = [](int j, bool top) { return (j % 4) + (top ? 8 : 0); };
+    const auto bore  = [](int j, bool top) { return 4 + (j % 4) + (top ? 8 : 0); };
+    for (int j = 0; j < 4; ++ j) {
+        // The top and the bottom, between the outline and the bore.
+        its.indices.emplace_back(outer(j, true), outer(j + 1, true), bore(j + 1, true));
+        its.indices.emplace_back(outer(j, true), bore(j + 1, true), bore(j, true));
+        its.indices.emplace_back(outer(j, false), bore(j + 1, false), outer(j + 1, false));
+        its.indices.emplace_back(outer(j, false), bore(j, false), bore(j + 1, false));
+        // The outer sides, facing out, and the bore's, facing into the bore.
+        its.indices.emplace_back(outer(j, false), outer(j + 1, false), outer(j + 1, true));
+        its.indices.emplace_back(outer(j, false), outer(j + 1, true), outer(j, true));
+        its.indices.emplace_back(bore(j + 1, false), bore(j, false), bore(j, true));
+        its.indices.emplace_back(bore(j + 1, false), bore(j, true), bore(j + 1, true));
+    }
+    return TriangleMesh(std::move(its));
+}
+
+// Number of walls a layer lays across the line y = 10 between x0 and x1 mm, counted as walls_across_side() does.
+size_t walls_across_line(const Layer &layer, double x0, double x1)
+{
+    const BoundingBox part = get_extents(layer.lslices);
+    const BoundingBox strip(Point(part.min.x() + scaled<coord_t>(x0), part.min.y() + scaled<coord_t>(9.99)),
+                            Point(part.min.x() + scaled<coord_t>(x1), part.min.y() + scaled<coord_t>(10.01)));
+    std::vector<coord_t> positions;
+    for (const LayerRegion *region : layer.regions())
+        for (const Polyline &piece : intersection_pl(region->perimeters.as_polylines(), strip.polygon()))
+            positions.emplace_back((piece.first_point().x() + piece.last_point().x()) / 2);
+    std::sort(positions.begin(), positions.end());
+    size_t walls = 0;
+    for (size_t i = 0; i < positions.size(); ++ i)
+        if (i == 0 || positions[i] - positions[i - 1] > scaled<coord_t>(0.1))
+            ++ walls;
+    return walls;
+}
+
 // One part, of the process's settings.
 
 } // namespace
@@ -925,6 +969,73 @@ TEST_CASE("A modifier reinforcing walls and shells tapers each by its own transi
         CHECK_THAT(probe.solid_edge(layer_id, 35., 45.), Catch::Matchers::WithinAbs(7. - double(k), grid));
         CHECK_THAT(probe.solid_edge(layer_id, 25., 15.), Catch::Matchers::WithinAbs(7. - double(k), grid));
     }
+}
+
+// A 60 x 20 x 4 mm plate with a bore over x = 26..34, y = 6..14, and a modifier over x = 20..40 reinforcing it: 4 walls over
+// the plate's 2, tapered, and the 7 layer top and bottom shells of top_taper_modifier() over the plate's 3, tapered with a
+// taper ratio of 5. The bore's walls and its rims on the top and bottom faces lie in the zone, so they get the modifier's
+// walls and shells, and both return to the plate's outside the modifier: the layer k layers from the top or bottom is in
+// the shell out to 7 - k mm from the modifier.
+TEST_CASE("A modifier around a bore tapers both the walls and the shells of the plate", "[Shells][ShellTaper]")
+{
+    ModifierBox modifier = top_taper_modifier({ { "top_shell_layers", 7 }, { "bottom_shell_layers", 7 }, { "bottom_shell_transition", "taper" },
+                                                { "bottom_shell_transition_taper_ratio", 5. }, { "wall_loops", 4 },
+                                                { "wall_thickness_transition", "taper" }, { "wall_transition_taper_ratio", 5. } });
+    modifier.x0 = 20.;
+    modifier.x1 = 40.;
+    Print print;
+    Model model;
+    const PrintObject &object = slice_meshes_with_modifiers(print, model, projection_config("ensure_all"),
+                                                            { plate_with_bore(60.f, 20.f, 4.f, 26.f, 34.f, 6.f, 14.f) }, { modifier });
+    REQUIRE(object.layers().size() == 20);
+
+    // The walls, half way up: the modifier's around the bore, and the plate's well beyond the taper.
+    const Layer &layer = *object.get_layer(10);
+    CHECK(walls_across_line(layer, 23., 26.5) == 4);
+    CHECK(walls_across_line(layer, 33.5, 37.) == 4);
+    CHECK(walls_across_side(layer, 30.) == 4);
+    CHECK(walls_across_side(layer, 55.) == 2);
+
+    // The shells: the modifier's between its edge and the bore, the plate's beyond the taper, and in between a layer at a time.
+    const ShellProbe probe(object);
+    CHECK(probe.top_depth(22.) == 7);
+    CHECK(probe.bottom_depth(22.) == 7);
+    CHECK(probe.top_depth(55.) == 3);
+    CHECK(probe.bottom_depth(5.) == 3);
+    const double grid = 0.5;
+    for (size_t k = 3; k <= 5; ++ k) {
+        CAPTURE(k);
+        const double expected = 7. - double(k);
+        CHECK_THAT(probe.solid_edge(object.layers().size() - 1 - k, 40., 50.), Catch::Matchers::WithinAbs(expected, grid));
+        CHECK_THAT(probe.solid_edge(k, 20., 10.), Catch::Matchers::WithinAbs(expected, grid));
+    }
+}
+
+// With Only one wall on top surfaces, a modifier over x = 25..35 thinning the top shell to none, tapered back to the strap's
+// 3 layers over 3 mm as in the test above. Inside the modifier the top layer is sparse infill, as stock makes it. Over the
+// taper the strap keeps its top layer as a top surface, and so its single wall there.
+TEST_CASE("A modifier thinning the top shell to none keeps the top surface and its single wall over the taper", "[Shells][ShellTaper]")
+{
+    DynamicPrintConfig config = projection_config("ensure_all");
+    config.set_deserialize_strict({ { "only_one_wall_top", true } });
+    Print print;
+    Model model;
+    const PrintObject &object = slice_meshes_with_modifiers(print, model, config, { make_cube(60., 20., 4.) },
+                                                            { top_taper_modifier({ { "top_shell_layers", 0 } }) });
+    REQUIRE(object.layers().size() == 20);
+    const ShellProbe probe(object);
+    const size_t top = object.layers().size() - 1;
+    auto top_surface = [&probe, top](double x) {
+        return probe.filled(top, probe.at(x, 10.), [](const Surface &surface) { return surface.surface_type == stTop; });
+    };
+    CHECK_FALSE(probe.solid(top, probe.at(30., 10.)));
+    CHECK(top_surface(36.));
+    CHECK(top_surface(45.));
+    CHECK(top_surface(24.));
+    const Layer &top_layer = *object.get_layer(int(top));
+    CHECK(walls_across_side(top_layer, 37.) == 1);
+    CHECK(walls_across_side(top_layer, 45.) == 1);
+    CHECK(walls_across_side(*object.get_layer(int(top) - 4), 45.) == 2);
 }
 
 // The staircase of a thickening top taper lies over sparse infill at each step. bridge_over_infill() turns a step wider
