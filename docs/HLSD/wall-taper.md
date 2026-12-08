@@ -31,6 +31,9 @@ mesh, so its zone would be the whole part. Slicing ignores the transition on a
 painted modifier: it gets no taper key and slices like Default, and validation does
 not check it.
 
+The top and bottom shells of a modifier taper the same way, by default whenever
+its walls do; see [Shell Taper](shell-taper.md).
+
 ## The zone and the taper
 
 The zone of a modifier is the part of the part's surface that lies inside the

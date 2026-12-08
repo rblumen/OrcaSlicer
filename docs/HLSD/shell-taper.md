@@ -1,0 +1,104 @@
+# Shell Taper — High Level Design
+
+## Purpose and scope
+
+A volume modifier that sets a different top or bottom shell from its part changes
+the shell in one step at its outline: under a top surface inside the modifier
+there are the modifier's solid layers, and just outside it the part's. Around a
+reinforced area, such as a bore, the step is a seam through the solid layers and
+a sudden change in stiffness.
+
+The Tapered shell transition grades the change instead. Inside the modifier the
+shell is the modifier's. Outside it, it returns to the part's over a taper along
+the part's surface, one layer at a time. It is the shell counterpart of the
+[wall taper](wall-taper.md), and reuses its zone and distance.
+
+Four options, set on the modifier, control it:
+
+| Option | Meaning |
+| --- | --- |
+| `top_shell_transition` | Match walls (`match_walls`), Default (step at modifier edge) (`default`) or Tapered shell (`taper`), for the change from the part's top shell to the modifier's. |
+| `top_shell_transition_taper_ratio` | rho_s: mm of taper per mm of shell depth changed, 20 by default. 0 keeps the step. |
+| `bottom_shell_transition` | The same for the bottom shell. |
+| `bottom_shell_transition_taper_ratio` | The same for the bottom shell. |
+
+Top and bottom are separate, as the other top and bottom shell options are.
+Match walls, the default, tapers the shell when the modifier's own
+`wall_thickness_transition` is Tapered wall, with the wall taper's ratio
+`wall_transition_taper_ratio`, so a user who reinforces with a tapered wall gets
+tapered shells with one setting. It follows the setting, not whether the wall
+taper takes effect: the shell taper does not need the walls to share a wall
+generator, so it also works with the Classic wall generator, and a wall taper
+that falls back to Default leaves the shell taper as set.
+
+As for the wall taper, the transition acts only on a mesh modifier that sets it
+itself; it does nothing on a part, a layer range or a painted modifier, and the
+settings tab shows it only for a mesh modifier.
+
+## The rule and the taper
+
+The stock projection puts the layer k layers below a top surface (above a bottom
+surface), at a Z distance dz from it, in the shell where k < n or dz < T, n being
+the shell layer count and T the minimum shell thickness. A zone, the part's
+surface inside the modifier as for the wall taper, changes the rule from the
+part's (n0, T0) to the modifier's (n1, T1). Over the taper both terms return to
+the part's linearly in the geodesic distance d from the zone's boundary:
+
+    n(d) = n1 - (n1 - n0) * t,    T(d) = T1 - (T1 - T0) * t,    t = clamp(d / L_s, 0, 1)
+    L_s  = |D1 - D0| * rho_s
+
+D is the shell's depth at the object's largest layer height. Where n and T move in
+opposite directions, the rule of the thinner end also holds, so the shell never
+dips below both ends mid-taper. Interpolating the rule rather than a depth keeps
+the shell exactly the stock one inside the zone and beyond the taper, whatever
+the layer heights. Where zones overlap the thicker shell wins, as for walls. The
+details are at the top of `ShellDepthField.hpp`.
+
+## Projection
+
+`ShellDepthField` holds one `SurfaceZoneDistance` per zone, with a top and a
+bottom profile. Before the shell projection, `make_shell_levels()` thresholds it
+per layer into `LayerShellLevels`: the reach, where some zone decides the shell,
+and for each k the area where the rule puts the layer k layers away in the shell.
+They are contours, by marching squares, of samples on a 0.5 mm grid.
+
+Both stock projections take the levels. `discover_vertical_shells()` and
+`discover_horizontal_shells()` project a surface by the stock rule outside the
+reach, and inside it by the level of each k. Inside the reach, the surfaces of
+every region are projected, so the shell of a zone carries on below a modifier
+shorter than it, except with Interface shells, which keep each region's shells
+to itself.
+
+Where no modifier tapers a shell, no field is built, the levels are empty, and
+both projections run their stock code.
+
+## Regions
+
+A modifier whose shell differs from its part's would build its own shell in its
+own region, with the step at its outline. `decide_shell_tapers()` keys the
+modifier's region with the part's shell (`TaperKey`), and
+`PrintRegion::shell_default_counts()` gives the part's shell where the region is
+tapered, so the stock rule outside every reach builds the part's shell. A
+modifier with the same shell as its part needs nothing and is not keyed.
+
+Each zone acts only on the regions of its part whose shell is the one it returns
+to, and on the modifier's own, in each height range (`ShellTaperProfile::regions`),
+including painted copies of them. The surfaces of other regions, such as another
+part, or a height range where the part has another shell, keep their own shell
+where they lie within reach. Where zones with different regions overlap, a
+region either one applies to is tapered.
+
+## Constraints
+
+- **Off unless asked for.** Nothing is keyed or built without a modifier set to
+  Tapered shell, or set to Match walls with a tapered wall, that changes the
+  shell, so existing projects and profiles slice unchanged. Projects saved
+  without the options load as Match walls.
+- **No spiral vase mode.** A modifier with a tapered shell is an error there.
+- **Consistent settings.** A modifier whose shell, or its part's, differs between
+  the object's height ranges keeps the step on that side, with a warning, as does
+  one whose taper ratio is 0. The top and bottom fall back independently.
+- **The part's own mesh.** The distance runs straight across a hole cut by a
+  negative volume rather than around it, so behind a hole the taper may end early
+  by up to the hole's width. Top and bottom faces lie on the part's mesh, so
+  unlike walls, a hole does not hide them.
