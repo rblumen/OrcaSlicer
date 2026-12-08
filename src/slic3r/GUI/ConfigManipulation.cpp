@@ -1290,6 +1290,16 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
     toggle_line("wall_transition_taper_ratio", !is_global_config, -1, modifier_reason);
     toggle_field("wall_transition_taper_ratio", config->opt_enum<WallThicknessTransition>("wall_thickness_transition") == WallThicknessTransition::Taper, -1,
                  _L("Set Wall thickness transition to Tapered wall (no inner loops) to edit its taper ratio."));
+    // Orca: the shell transitions act only on modifiers as well, and each taper ratio only on Tapered shell: with Match walls the
+    // shell uses Wall transition taper ratio.
+    toggle_line("top_shell_transition", !is_global_config, -1, modifier_reason);
+    toggle_line("top_shell_transition_taper_ratio", !is_global_config, -1, modifier_reason);
+    toggle_field("top_shell_transition_taper_ratio", config->opt_enum<ShellTransition>("top_shell_transition") == ShellTransition::Taper, -1,
+                 _L("Set Top shell transition to Tapered shell to edit its taper ratio."));
+    toggle_line("bottom_shell_transition", !is_global_config, -1, modifier_reason);
+    toggle_line("bottom_shell_transition_taper_ratio", !is_global_config, -1, modifier_reason);
+    toggle_field("bottom_shell_transition_taper_ratio", config->opt_enum<ShellTransition>("bottom_shell_transition") == ShellTransition::Taper, -1,
+                 _L("Set Bottom shell transition to Tapered shell to edit its taper ratio."));
 
     toggle_line("support_interface_not_for_body",config->opt_int("support_interface_filament")&&!config->opt_int("support_filament"), -1,
                 _L("Select a specific support interface filament and use the default support filament to show this setting."));

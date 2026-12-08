@@ -295,6 +295,15 @@ enum class WallThicknessTransition
     Taper,
 };
 
+// Orca: How the top or bottom shell depth changes at the outline of a modifier: MatchWalls follows the modifier's wall thickness
+// transition and its taper ratio, Default steps at the outline, Taper grades the depth over a taper outside it.
+enum class ShellTransition
+{
+    MatchWalls,
+    Default,
+    Taper,
+};
+
 // IMEX: physical bed corner where tool T0 sits. Determines how tool indices
 // map to bed zones (front = lower Y near operator, rear = higher Y).
 enum class ImexToolLayout {
@@ -874,6 +883,7 @@ CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(InfillStrategy)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(AdaptiveInfillMode)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(AdaptiveInfillGradient)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(WallThicknessTransition)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(ShellTransition)
 
 #undef CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS
 
@@ -1683,6 +1693,10 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionEnum<WallDirection>,  wall_direction))
     ((ConfigOptionEnum<WallThicknessTransition>, wall_thickness_transition))
     ((ConfigOptionFloat,                wall_transition_taper_ratio))
+    ((ConfigOptionEnum<ShellTransition>, top_shell_transition))
+    ((ConfigOptionFloat,                top_shell_transition_taper_ratio))
+    ((ConfigOptionEnum<ShellTransition>, bottom_shell_transition))
+    ((ConfigOptionFloat,                bottom_shell_transition_taper_ratio))
 
     // Orca: other flow ratios (available for overriding, if set_other_flow_ratios is enabled)
     ((ConfigOptionFloat,                first_layer_flow_ratio))

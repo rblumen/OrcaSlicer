@@ -3578,6 +3578,8 @@ void TabPrint::build()
 
         optgroup->append_single_option_line("top_shell_layers", "strength_settings_top_bottom_shells#shell-layers");
         optgroup->append_single_option_line("top_shell_thickness", "strength_settings_top_bottom_shells#shell-thickness");
+        optgroup->append_single_option_line("top_shell_transition", "strength_settings_top_bottom_shells#shell-transition");
+        optgroup->append_single_option_line("top_shell_transition_taper_ratio", "strength_settings_top_bottom_shells#shell-transition-taper-ratio");
         optgroup->append_single_option_line("top_color_penetration_layers", "strength_settings_top_bottom_shells#paint-penetration-layers");
         optgroup->append_single_option_line("top_surface_density", "strength_settings_top_bottom_shells#surface-density");
         optgroup->append_single_option_line("top_surface_pattern", "strength_settings_top_bottom_shells#surface-pattern");
@@ -3588,6 +3590,8 @@ void TabPrint::build()
         optgroup->append_single_option_line("top_surface_expansion_direction", "strength_settings_top_bottom_shells#surface-expansion-direction");
         optgroup->append_single_option_line("bottom_shell_layers", "strength_settings_top_bottom_shells#shell-layers");
         optgroup->append_single_option_line("bottom_shell_thickness", "strength_settings_top_bottom_shells#shell-thickness");
+        optgroup->append_single_option_line("bottom_shell_transition", "strength_settings_top_bottom_shells#shell-transition");
+        optgroup->append_single_option_line("bottom_shell_transition_taper_ratio", "strength_settings_top_bottom_shells#shell-transition-taper-ratio");
         optgroup->append_single_option_line("bottom_color_penetration_layers", "strength_settings_top_bottom_shells#paint-penetration-layers");
         optgroup->append_single_option_line("bottom_surface_density", "strength_settings_top_bottom_shells#surface-density");
         optgroup->append_single_option_line("bottom_surface_pattern", "strength_settings_top_bottom_shells#surface-pattern");
@@ -4398,7 +4402,8 @@ void TabPrintModel::toggle_options()
     if (modifiers)
         return;
     const wxString reason = _L("This setting is available only in modifier settings.");
-    for (const char *opt_key : { "wall_thickness_transition", "wall_transition_taper_ratio" })
+    for (const char *opt_key : { "wall_thickness_transition", "wall_transition_taper_ratio", "top_shell_transition", "top_shell_transition_taper_ratio",
+                                 "bottom_shell_transition", "bottom_shell_transition_taper_ratio" })
         toggle_line(opt_key, false, -1, reason);
 }
 

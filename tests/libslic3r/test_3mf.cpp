@@ -394,6 +394,9 @@ TEST_CASE("A modifier's wall thickness transition survives a project round trip"
         { "wall_loops",            4 },
         { "wall_thickness_transition", "taper" },
         { "wall_transition_taper_ratio", 7.5 },
+        { "top_shell_transition", "taper" },
+        { "top_shell_transition_taper_ratio", 12.5 },
+        { "bottom_shell_transition", "default" },
     });
     object->add_volume(make_cube(10.0, 10.0, 10.0), ModelVolumeType::PARAMETER_MODIFIER)->config.apply(modifier_config);
     object->add_instance();
@@ -434,6 +437,9 @@ TEST_CASE("A modifier's wall thickness transition survives a project round trip"
     CHECK((*modifier)->config.opt_serialize("wall_thickness_transition") == "taper");
     CHECK_THAT((*modifier)->config.opt_float("wall_transition_taper_ratio"), Catch::Matchers::WithinAbs(7.5, 1e-9));
     CHECK((*modifier)->config.opt_int("wall_loops") == 4);
+    CHECK((*modifier)->config.opt_serialize("top_shell_transition") == "taper");
+    CHECK_THAT((*modifier)->config.opt_float("top_shell_transition_taper_ratio"), Catch::Matchers::WithinAbs(12.5, 1e-9));
+    CHECK((*modifier)->config.opt_serialize("bottom_shell_transition") == "default");
 }
 
 SCENARIO("Mirrored instance transforms survive 3mf round trips", "[3mf][Regression]") {

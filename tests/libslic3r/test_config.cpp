@@ -282,6 +282,34 @@ TEST_CASE("A config saved without the wall thickness transition loads as a hard 
     CHECK_THAT(region.wall_transition_taper_ratio.value, Catch::Matchers::WithinAbs(20., 1e-9));
 }
 
+TEST_CASE("The shell transitions default to matching the walls with a taper ratio of 20", "[Config][ShellTaper]")
+{
+    const PrintRegionConfig &defaults = PrintRegionConfig::defaults();
+    CHECK(defaults.top_shell_transition.value == ShellTransition::MatchWalls);
+    CHECK(defaults.bottom_shell_transition.value == ShellTransition::MatchWalls);
+    CHECK_THAT(defaults.top_shell_transition_taper_ratio.value, Catch::Matchers::WithinAbs(20., 1e-9));
+    CHECK_THAT(defaults.bottom_shell_transition_taper_ratio.value, Catch::Matchers::WithinAbs(20., 1e-9));
+    CHECK(DynamicPrintConfig::full_print_config().opt_serialize("top_shell_transition") == "match_walls");
+    CHECK(DynamicPrintConfig::full_print_config().opt_serialize("bottom_shell_transition") == "match_walls");
+}
+
+TEST_CASE("A config saved without the shell transitions loads them as matching the walls", "[Config][ShellTaper]")
+{
+    ScopedTemporaryFile tmp(".ini");
+    {
+        boost::nowide::ofstream ofs(tmp.string());
+        ofs << "top_shell_layers = 5\n";
+    }
+    DynamicPrintConfig loaded = DynamicPrintConfig::full_print_config();
+    const ConfigSubstitutions substitutions = loaded.load_from_ini(tmp.string(), ForwardCompatibilitySubstitutionRule::Disable);
+    CHECK(substitutions.empty());
+    PrintRegionConfig region;
+    region.apply(loaded, true);
+    CHECK(region.top_shell_layers.value == 5);
+    CHECK(region.top_shell_transition.value == ShellTransition::MatchWalls);
+    CHECK(region.bottom_shell_transition.value == ShellTransition::MatchWalls);
+}
+
 TEST_CASE("Flush-volume warning predicate respects used filament transitions", "[Config][Regression]")
 {
     const std::vector<double> multipliers = {1.0};

@@ -397,6 +397,14 @@ static t_config_enum_values s_keys_map_WallThicknessTransition{
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(WallThicknessTransition)
 
 //Orca
+static t_config_enum_values s_keys_map_ShellTransition{
+    { "match_walls", int(ShellTransition::MatchWalls) },
+    { "default", int(ShellTransition::Default) },
+    { "taper", int(ShellTransition::Taper) },
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(ShellTransition)
+
+//Orca
 static t_config_enum_values s_keys_map_SurfaceFillOrder{
     { "default",  int(SurfaceFillOrder::Default) },
     { "outward",  int(SurfaceFillOrder::Outward) },
@@ -6317,6 +6325,81 @@ void PrintConfigDef::init_fff_params()
                      "of 20 spreads over about 27 mm.\n\n"
                      "Higher values make a longer, gentler taper, but change the walls over a larger area around the modifier. "
                      "0 keeps the step, as with Default (full modifier loop), and slicing shows a warning.");
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(20.));
+
+    def = this->add("top_shell_transition", coEnum);
+    def->label = L("Top shell transition");
+    def->category = L("Strength");
+    // TRN: "Match walls", "Default (step at modifier edge)" and "Tapered shell" are the values of this option. "Wall thickness
+    // transition", "Wall transition taper ratio" and "Top shell transition taper ratio" are the names of other settings.
+    def->tooltip = L("How the top shell depth changes at the outline of a modifier that sets more or fewer top shell layers, or another "
+                     "top shell thickness, than the part.\n\n"
+                     "Match walls: as set by Wall thickness transition, with Wall transition taper ratio.\n"
+                     "Default (step at modifier edge): the top shell depth changes in one step at the modifier's outline.\n"
+                     "Tapered shell: the top shell depth changes gradually from the modifier's to the part's, outside the modifier, "
+                     "one layer at a time, over a length set by Top shell transition taper ratio.\n\n"
+                     "This applies only to a modifier that sets it or its wall thickness transition. It has no effect in the process or "
+                     "object settings, on parts or on painted modifiers, and nested modifiers do not inherit it.");
+    def->enum_keys_map = &ConfigOptionEnum<ShellTransition>::get_enum_values();
+    def->enum_values.push_back("match_walls");
+    def->enum_values.push_back("default");
+    def->enum_values.push_back("taper");
+    // TRN: A value of Top/Bottom shell transition: the shell follows the modifier's Wall thickness transition.
+    def->enum_labels.push_back(L("Match walls"));
+    // TRN: A value of Top/Bottom shell transition: the shell depth changes in one step at the modifier's outline.
+    def->enum_labels.push_back(L("Default (step at modifier edge)"));
+    // TRN: A value of Top/Bottom shell transition: the shell depth changes gradually outside the modifier.
+    def->enum_labels.push_back(L("Tapered shell"));
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<ShellTransition>(ShellTransition::MatchWalls));
+
+    def = this->add("top_shell_transition_taper_ratio", coFloat);
+    def->label = L("Top shell transition taper ratio");
+    def->category = L("Strength");
+    // TRN: "Tapered shell" is a value of the setting "Top shell transition".
+    def->tooltip = L("With a Tapered shell top shell transition, the length of the taper in mm per mm of change in top shell depth. "
+                     "For example, with 0.2 mm layers, going from 4 to 7 top shell layers adds 0.6 mm of depth, which a ratio of 20 "
+                     "spreads over about 12 mm.\n\n"
+                     "Higher values make a longer, gentler taper, but change the shell over a larger area around the modifier. "
+                     "0 keeps the step, and slicing shows a warning.");
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(20.));
+
+    def = this->add("bottom_shell_transition", coEnum);
+    def->label = L("Bottom shell transition");
+    def->category = L("Strength");
+    // TRN: "Match walls", "Default (step at modifier edge)" and "Tapered shell" are the values of this option. "Wall thickness
+    // transition", "Wall transition taper ratio" and "Bottom shell transition taper ratio" are the names of other settings.
+    def->tooltip = L("How the bottom shell depth changes at the outline of a modifier that sets more or fewer bottom shell layers, or "
+                     "another bottom shell thickness, than the part.\n\n"
+                     "Match walls: as set by Wall thickness transition, with Wall transition taper ratio.\n"
+                     "Default (step at modifier edge): the bottom shell depth changes in one step at the modifier's outline.\n"
+                     "Tapered shell: the bottom shell depth changes gradually from the modifier's to the part's, outside the modifier, "
+                     "one layer at a time, over a length set by Bottom shell transition taper ratio.\n\n"
+                     "This applies only to a modifier that sets it or its wall thickness transition. It has no effect in the process or "
+                     "object settings, on parts or on painted modifiers, and nested modifiers do not inherit it.");
+    def->enum_keys_map = &ConfigOptionEnum<ShellTransition>::get_enum_values();
+    def->enum_values.push_back("match_walls");
+    def->enum_values.push_back("default");
+    def->enum_values.push_back("taper");
+    def->enum_labels.push_back(L("Match walls"));
+    def->enum_labels.push_back(L("Default (step at modifier edge)"));
+    def->enum_labels.push_back(L("Tapered shell"));
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<ShellTransition>(ShellTransition::MatchWalls));
+
+    def = this->add("bottom_shell_transition_taper_ratio", coFloat);
+    def->label = L("Bottom shell transition taper ratio");
+    def->category = L("Strength");
+    // TRN: "Tapered shell" is a value of the setting "Bottom shell transition".
+    def->tooltip = L("With a Tapered shell bottom shell transition, the length of the taper in mm per mm of change in bottom shell depth. "
+                     "For example, with 0.2 mm layers, going from 3 to 6 bottom shell layers adds 0.6 mm of depth, which a ratio of 20 "
+                     "spreads over about 12 mm.\n\n"
+                     "Higher values make a longer, gentler taper, but change the shell over a larger area around the modifier. "
+                     "0 keeps the step, and slicing shows a warning.");
     def->min = 0;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(20.));
