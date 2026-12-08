@@ -577,6 +577,8 @@ set(lisbslic3r_sources
     Utils.hpp
     VariableWidth.cpp
     VariableWidth.hpp
+    ShellDepthField.cpp
+    ShellDepthField.hpp
     WallBand.cpp
     WallBand.hpp
     WallThicknessField.cpp

@@ -147,6 +147,21 @@ float wall_band_transition_angle(float configured_angle, double min_taper_ratio)
     return float(std::min(max_angle, std::max<double>(configured_angle, Geometry::rad2deg(std::atan(1. / min_taper_ratio)) + 5.)));
 }
 
+indexed_triangle_set sliced_volume_mesh(const PrintObject &object, const ModelVolume &volume)
+{
+    indexed_triangle_set its = volume.mesh().its;
+    its_transform(its, object.trafo_sliced() * volume.get_matrix(), true);
+    return its;
+}
+
+double object_max_layer_height(const PrintObject &object)
+{
+    double out = 0.;
+    for (const Layer *layer : object.layers())
+        out = std::max(out, layer->height);
+    return out;
+}
+
 namespace {
 
 // Where a modifier tapers the walls of a height range.
@@ -191,23 +206,6 @@ std::vector<WallTaperRegion> taper_regions(const PrintObject &object, const Tape
             if (shares[id])
                 out.push_back({ int(id), range.layer_height_range.first, range.layer_height_range.second });
     }
-    return out;
-}
-
-// The volume's mesh in the frame the layers were sliced in, see PrintObjectSlice.cpp.
-indexed_triangle_set sliced_volume_mesh(const PrintObject &object, const ModelVolume &volume)
-{
-    indexed_triangle_set its = volume.mesh().its;
-    its_transform(its, object.trafo_sliced() * volume.get_matrix(), true);
-    return its;
-}
-
-// The height of the object's tallest layer.
-double object_max_layer_height(const PrintObject &object)
-{
-    double out = 0.;
-    for (const Layer *layer : object.layers())
-        out = std::max(out, layer->height);
     return out;
 }
 

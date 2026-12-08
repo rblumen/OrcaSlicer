@@ -8,6 +8,8 @@
 // PerimeterGenerator::process_arachne() only swaps the band in, see wall_band_paths(), so that the
 // stock wall path is untouched wherever no Taper modifier changes the wall count.
 
+#include <admesh/stl.h>
+
 #include "Arachne/WallToolPaths.hpp"
 #include "Arachne/utils/ExtrusionLine.hpp"
 #include "ExPolygon.hpp"
@@ -124,6 +126,11 @@ struct WallTaperCut
 
     bool operator<(const WallTaperCut &rhs) const { return std::tie(modifier, negative) < std::tie(rhs.modifier, rhs.negative); }
 };
+
+// The volume's mesh in the frame the layers were sliced in, see PrintObjectSlice.cpp. The taper fields measure on it.
+indexed_triangle_set sliced_volume_mesh(const PrintObject &object, const ModelVolume &volume);
+// The height of the object's tallest layer.
+double object_max_layer_height(const PrintObject &object);
 
 // The thickness field of the object, fed by every modifier whose region shares the walls of the region it modifies over a
 // taper. nullptr if there is none, or none changes the wall count on the surface of a part. Adds the cuts within reach of the
