@@ -492,6 +492,64 @@ private:
     }
 };
 
+// The root of v in a union-find forest.
+int find_root(std::vector<int> &parent, int v)
+{
+    while (parent[v] != v)
+        v = parent[v] = parent[parent[v]];
+    return v;
+}
+
+// Per vertex, the root of the piece of the faces it is connected to.
+template<class Faces> std::vector<int> connected_pieces(size_t count, const Faces &faces)
+{
+    std::vector<int> parent(count);
+    std::iota(parent.begin(), parent.end(), 0);
+    for (const auto &face : faces) {
+        parent[find_root(parent, int(face[1]))] = find_root(parent, int(face[0]));
+        parent[find_root(parent, int(face[2]))] = find_root(parent, int(face[0]));
+    }
+    for (size_t v = 0; v < count; ++ v)
+        parent[v] = find_root(parent, int(v));
+    return parent;
+}
+
+// The vertices with no solved distance that only the volumes cut from `original` keep apart from the zone's boundary: their
+// piece of the unsolved surface lies on no shell of `original`, or on one the boundary lies on as well.
+std::vector<char> cut_off(const std::vector<Vec3d> &vertices, const std::vector<Vec3i32> &faces, const std::vector<double> &solved,
+                          const std::vector<size_t> &boundary, const indexed_triangle_set &original)
+{
+    std::vector<char>    out(vertices.size(), 0);
+    std::vector<Vec3i32> unsolved;
+    for (const Vec3i32 &face : faces)
+        if (! std::isfinite(solved[face[0]]) && ! std::isfinite(solved[face[1]]) && ! std::isfinite(solved[face[2]]))
+            unsolved.emplace_back(face);
+    if (unsolved.empty())
+        return out;
+    TreeMesh tree;
+    tree.its = original;
+    tree.build_tree();
+    const std::vector<int> shells = connected_pieces(original.vertices.size(), original.indices);
+    auto shell_at = [&](const Vec3d &p) {
+        size_t face;
+        Vec3d  closest;
+        return tree.distance(p, face, closest) > SHARED_FACE_TOLERANCE ? -1 : shells[original.indices[face][0]];
+    };
+    std::vector<char> reached(original.vertices.size(), 0);
+    for (size_t v : boundary)
+        if (const int shell = shell_at(vertices[v]); shell >= 0)
+            reached[shell] = 1;
+    const std::vector<int> pieces = connected_pieces(vertices.size(), unsolved);
+    // Per piece, whether it lies on a shell of the original out of the boundary's reach, and on one within it.
+    std::vector<char> on_unreached(vertices.size(), 0), on_reached(vertices.size(), 0);
+    for (const Vec3i32 &face : unsolved)
+        if (const int shell = shell_at((vertices[face[0]] + vertices[face[1]] + vertices[face[2]]) / 3.); shell >= 0)
+            (reached[shell] ? on_reached : on_unreached)[pieces[face[0]]] = 1;
+    for (size_t v = 0; v < vertices.size(); ++ v)
+        out[v] = ! std::isfinite(solved[v]) && (on_reached[pieces[v]] || ! on_unreached[pieces[v]]);
+    return out;
+}
+
 // Geodesic distance from the source vertices to all vertices of a triangle mesh by the heat
 // method (Crane, Weischedel, Wardetzky 2013): let heat flow from the sources for a short time,
 // normalize its gradient, and find the function whose gradient that is. It works on the intrinsic
@@ -536,11 +594,7 @@ std::vector<double> heat_distances(const std::vector<Vec3d> &vertices, const std
     // Connected components over the valid faces, to leave out those without a source.
     std::vector<int> parent(num_vertices);
     std::iota(parent.begin(), parent.end(), 0);
-    auto find = [&parent](int v) {
-        while (parent[v] != v)
-            v = parent[v] = parent[parent[v]];
-        return v;
-    };
+    auto find = [&parent](int v) { return find_root(parent, v); };
     for (size_t f = 0; f < num_faces; ++ f)
         if (double_areas[f] > 0.) {
             const int root = find(faces[f][0]);
@@ -808,7 +862,8 @@ double SurfaceZoneDistance::signed_distance(const Vec3d &p) const
     return std::clamp(d, - m_inside_limit, m_outside_limit);
 }
 
-SurfaceZoneDistance SurfaceZoneDistance::build(const indexed_triangle_set &part, const indexed_triangle_set &modifier_mesh, const SurfaceZoneDistanceParams &params)
+SurfaceZoneDistance SurfaceZoneDistance::build(const indexed_triangle_set &part, const indexed_triangle_set &modifier_mesh, const SurfaceZoneDistanceParams &params,
+                                               const indexed_triangle_set *original)
 {
     assert(params.fine_edge > 0.);
     SurfaceZoneDistance zone;
@@ -1015,6 +1070,8 @@ SurfaceZoneDistance SurfaceZoneDistance::build(const indexed_triangle_set &part,
         }
     }
 
+    const std::vector<char> apart = original == nullptr ? std::vector<char>() : cut_off(vertices, faces, solved, boundary, *original);
+
     zone.m_distance.resize(vertices.size());
     zone.m_surface.its.vertices.resize(vertices.size());
     for (size_t v = 0; v < vertices.size(); ++ v) {
@@ -1024,7 +1081,7 @@ SurfaceZoneDistance SurfaceZoneDistance::build(const indexed_triangle_set &part,
             // The straight line distance bounds the geodesic one from below. It stands in for it
             // where the solve did not reach, on a shell or a piece of the band with no boundary of
             // its own, or failed, and catches what the heat flow does not resolve far away.
-            d = ! std::isfinite(solved[v]) ? lower_bound[v] : std::max(solved[v], lower_bound[v]);
+            d = ! apart.empty() && apart[v] ? limit : ! std::isfinite(solved[v]) ? lower_bound[v] : std::max(solved[v], lower_bound[v]);
             d = level[v] < 0. ? - std::min(d, limit) : std::min(d, limit);
         }
         zone.m_distance[v]             = float(d);
