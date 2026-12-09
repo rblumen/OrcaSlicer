@@ -72,6 +72,13 @@ to itself.
 Where no modifier tapers a shell, no field is built, the levels are empty, and
 both projections run their stock code.
 
+The lowest top shell layer over sparse infill is an internal bridge, and
+`bridge_over_infill()` extends a bridge until it rests on the sparse infill lines
+below. So the printed edge of that layer follows the infill grid, up to about
+one infill cell beyond where the taper ends it. A short top taper on a coarse
+infill can be smaller than one cell. The layers above it, and the bottom shell,
+end where the levels put them.
+
 ## Regions
 
 A modifier whose shell differs from its part's would build its own shell in its
