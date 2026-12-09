@@ -1050,9 +1050,7 @@ TEST_CASE("The staircase of a tapered top shell steps inward going down without 
 {
     const char *ensure_vertical_shell_thickness = GENERATE("ensure_all", "none");
     const auto [taper_ratio, sparse_infill_density] = GENERATE(table<double, const char *>({ { 5., "15%" }, { 10., "15%" }, { 6., "10%" } }));
-    // The extra bridge layer is left off: it leaves holes over a stock bridge that this test would catch, a stock bug fixed
-    // apart from the shell taper.
-    const char *extra_bridge_layer              = "disabled";
+    const char *extra_bridge_layer              = GENERATE("disabled", "apply_to_all");
     CAPTURE(ensure_vertical_shell_thickness, taper_ratio, sparse_infill_density, extra_bridge_layer);
 
     DynamicPrintConfig config = projection_config(ensure_vertical_shell_thickness);
