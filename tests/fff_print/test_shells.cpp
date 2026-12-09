@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <functional>
 #include <initializer_list>
 #include <optional>
 #include <string>
@@ -115,9 +116,10 @@ const PrintRegion *region_with_top_shell_layers(const Print &print, int top_shel
 
 
 // One object of the given parts, in the frame they are given in, with the modifiers in the order given, sliced. part_configs,
-// if given, has the settings of each part.
+// if given, has the settings of each part. `edit` may change the object before it is applied.
 const PrintObject &slice_meshes_with_modifiers(Print &print, Model &model, const DynamicPrintConfig &config, std::vector<TriangleMesh> parts,
-                                               const std::vector<ModifierBox> &modifiers, const std::vector<DynamicPrintConfig> &part_configs = {})
+                                               const std::vector<ModifierBox> &modifiers, const std::vector<DynamicPrintConfig> &part_configs = {},
+                                               const std::function<void(ModelObject&)> &edit = {})
 {
     Test::init_print({ parts.front() }, print, model, config, nullptr, false);
     ModelObject *object = model.objects.front();
@@ -126,6 +128,8 @@ const PrintObject &slice_meshes_with_modifiers(Print &print, Model &model, const
     for (size_t i = 0; i < part_configs.size(); ++ i)
         object->volumes[i]->config.apply(part_configs[i]);
     add_modifiers(*object, modifiers);
+    if (edit)
+        edit(*object);
     print.apply(model, config);
     print.process();
     return *print.objects().front();
@@ -820,6 +824,113 @@ TEST_CASE("A modifier with a tapered top shell leaves the shell of another part 
     CHECK(probe.top_depth(29.) >= 5);
     CHECK(probe.top_depth(31.) == 2);
     CHECK(probe.top_depth(45.) == 2);
+}
+
+// A modifier nested in another one tapers back to the outer modifier's shell. The strap has 3 top layers, the outer modifier
+// over x = 15..45 sets 5 with the Default transition, and the inner one over x = 25..35 sets 7 tapered with a ratio of 5:
+// its taper runs (1.4 - 1.0) * 5 = 2 mm, over which the shell steps from 7 layers to the outer modifier's 5, so 1.5 mm
+// out it is 7 - 2 * 0.75 = 5.5 layers: the layer 5 below the top is still solid there. The one below it lies over sparse
+// infill, and bridge_over_infill() widens it to anchor it, so it is not checked. Beyond the taper the outer modifier's 5
+// hold, and outside that the strap's 3.
+TEST_CASE("A modifier nested in another one tapers its top shell back to the outer modifier's", "[Shells][ShellTaper]")
+{
+    const char *ensure_vertical_shell_thickness = GENERATE("ensure_all", "none");
+    CAPTURE(ensure_vertical_shell_thickness);
+
+    DynamicPrintConfig outer_config;
+    outer_config.set_deserialize_strict({ { "top_shell_layers", 5 }, { "top_shell_transition", "default" } });
+    const ModifierBox outer { 15., 45., -1., 7., outer_config };
+    Print print;
+    Model model;
+    const PrintObject &object = slice_meshes_with_modifiers(print, model, projection_config(ensure_vertical_shell_thickness), { make_cube(60., 20., 4.) },
+                                                            { outer, top_taper_modifier() });
+    REQUIRE(object.layers().size() == 20);
+    const ShellProbe probe(object);
+    const size_t top = object.layers().size() - 1;
+    CHECK(probe.top_depth(30.) == 7);
+    CHECK(probe.solid(top - 5, probe.at(36.5, 10.)));
+    CHECK(probe.solid(top - 5, probe.at(23.5, 10.)));
+    CHECK(probe.top_depth(40.) == 5);
+    CHECK(probe.top_depth(20.) == 5);
+    CHECK(probe.top_depth(52.) == 3);
+}
+
+// Two parts with different shells, each with its own modifier tapering its top shell, far apart in XY but at the same height.
+// The second part has 2 top layers and no minimum. The first part's modifier over x = 18..28 tapers 7 layers back to its 3
+// over 4 mm, which crosses onto the second part from x = 30; the second part's modifier over x = 50..58 tapers 7 layers back
+// to its 2 over (1.4 - 0.4) * 5 = 5 mm. Neither taper reaches the other part's shell.
+TEST_CASE("Modifiers tapering the top shells of two parts each leave the other part's shell alone", "[Shells][ShellTaper]")
+{
+    const char *ensure_vertical_shell_thickness = GENERATE("ensure_all", "none");
+    CAPTURE(ensure_vertical_shell_thickness);
+
+    TriangleMesh second = make_cube(30., 20., 4.);
+    second.translate(30., 0., 0.);
+    ModifierBox first_modifier = top_taper_modifier();
+    first_modifier.x0          = 18.;
+    first_modifier.x1          = 28.;
+    ModifierBox second_modifier = top_taper_modifier();
+    second_modifier.x0          = 50.;
+    second_modifier.x1          = 58.;
+    Print print;
+    Model model;
+    const PrintObject &object = slice_meshes_with_modifiers(print, model, projection_config(ensure_vertical_shell_thickness),
+                                                            { make_cube(30., 20., 4.), std::move(second) }, { first_modifier, second_modifier },
+                                                            { DynamicPrintConfig(), part_config({ { "top_shell_layers", 2 }, { "top_shell_thickness", 0. } }) });
+    REQUIRE(object.layers().size() == 20);
+    const ShellProbe probe(object);
+    CHECK(probe.top_depth(23.) == 7);
+    CHECK(probe.top_depth(31.) == 2);
+    CHECK(probe.top_depth(40.) == 2);
+    CHECK(probe.top_depth(54.) == 7);
+    CHECK(probe.top_depth(5.) == 3);
+}
+
+// With interface shells each region builds the shell under its own top surfaces. The modifier over x = 25..35 ends 2 mm below
+// the strap's top, and its 7 tapered top layers lie under its own top face at z = 2, inside the strap and out of reach of the
+// strap's surface, so they are the modifier's, as with the Default transition: layers 3 to 9, not only the strap's 3.
+TEST_CASE("With interface shells a modifier with a tapered top shell keeps its own shell under its top inside the part", "[Shells][ShellTaper]")
+{
+    const char *ensure_vertical_shell_thickness = GENERATE("ensure_all", "none");
+    CAPTURE(ensure_vertical_shell_thickness);
+
+    DynamicPrintConfig config = projection_config(ensure_vertical_shell_thickness);
+    config.set_deserialize_strict({ { "interface_shells", 1 } });
+    ModifierBox modifier = top_taper_modifier();
+    modifier.z1          = 2.;
+    Print print;
+    Model model;
+    const PrintObject &object = slice_meshes_with_modifiers(print, model, config, { make_cube(60., 20., 4.) }, { modifier });
+    REQUIRE(object.layers().size() == 20);
+    const ShellProbe probe(object);
+    for (size_t layer = 3; layer <= 9; ++ layer) {
+        CAPTURE(layer);
+        CHECK(probe.solid(layer, probe.at(30., 10.)));
+    }
+    CHECK(probe.top_depth(30.) == 3);
+}
+
+// A modifier whose top shell differs from the strap's but is as deep at the nominal 0.2 mm layer height, 4 layers against the
+// strap's 3 with a 0.8 mm minimum, has no top taper: it keeps its own top shell, as with the Default transition, whatever the
+// layers. Over a height range of 0.1 mm layers at the top that is 4 layers under the modifier, where the strap's rule gives 8.
+// Its bottom shell tapers, so the object has shell taper levels.
+TEST_CASE("A modifier with a tapered top shell as deep as its part's keeps its own top shell", "[Shells][ShellTaper]")
+{
+    DynamicPrintConfig config = projection_config("none");
+    config.set_deserialize_strict({ { "top_shell_thickness", 0.8 } });
+    ModifierBox modifier = top_taper_modifier({ { "top_shell_layers", 4 }, { "top_shell_thickness", 0. }, { "bottom_shell_layers", 5 },
+                                                { "bottom_shell_transition", "taper" } });
+    DynamicPrintConfig range_config;
+    range_config.set_deserialize_strict({ { "layer_height", 0.1 } });
+    Print print;
+    Model model;
+    const PrintObject &object = slice_meshes_with_modifiers(print, model, config, { make_cube(60., 20., 4.) }, { modifier }, {},
+                                                            [&range_config](ModelObject &object) { object.layer_config_ranges[{ 2., 4. }].assign_config(range_config); });
+    REQUIRE(object.layers().size() == 30);
+    const ShellProbe probe(object);
+    CHECK(probe.top_depth(30.) == 4);
+    CHECK(probe.top_depth(5.) == 8);
+    CHECK(probe.bottom_depth(30.) == 5);
 }
 
 // The modifier covers only the top 2 layers of the strap, so its region does not reach down the 7 layers of its shell.

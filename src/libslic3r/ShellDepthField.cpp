@@ -6,7 +6,9 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <iterator>
 #include <optional>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -339,10 +341,11 @@ ShellLevels threshold(const marchsq::ShellRaster &raster, const std::vector<cons
 
 } // namespace
 
-LayerShellLevels make_layer_shell_levels(const ShellDepthField &field, const BoundingBox &extents, double z, const std::vector<double> &top_offsets,
-                                         const std::vector<double> &bottom_offsets)
+std::pair<std::vector<ShellLevels>, std::vector<ShellLevels>> make_layer_shell_levels_by_group(
+    const ShellDepthField &field, const BoundingBox &extents, double z, const std::vector<double> &top_offsets, const std::vector<double> &bottom_offsets,
+    const std::vector<std::vector<size_t>> &top_groups, const std::vector<std::vector<size_t>> &bottom_groups)
 {
-    LayerShellLevels out;
+    std::pair<std::vector<ShellLevels>, std::vector<ShellLevels>> out(top_groups.size(), bottom_groups.size());
     const BoundingBoxf3 reach = field.reach();
     if (! extents.defined || ! reach.defined || z < reach.min.z() || z > reach.max.z())
         return out;
@@ -356,25 +359,42 @@ LayerShellLevels make_layer_shell_levels(const ShellDepthField &field, const Bou
     bbox.offset(cell);
     bbox.merge(align_to_grid(bbox.min, Point(cell, cell)));
     std::vector<const SurfaceZoneDistance*> distances;
-    std::vector<const ShellTaperProfile*>    top, bottom;
-    for (const ShellDepthField::ZoneField &zone : field.m_zones) {
+    for (const ShellDepthField::ZoneField &zone : field.m_zones)
         distances.emplace_back(zone.active() ? &zone.distance : nullptr);
-        top.emplace_back(zone.active() && zone.top.active() ? &zone.top : nullptr);
-        bottom.emplace_back(zone.active() && zone.bottom.active() ? &zone.bottom : nullptr);
-    }
     const marchsq::ShellRaster raster(distances, bbox, z);
 
-    out.top    = threshold(raster, top, top_offsets);
-    out.bottom = threshold(raster, bottom, bottom_offsets);
+    // The zones of each group, the others nullptr, through one threshold per group.
+    auto by_group = [&field, &raster](ShellSide side, const std::vector<std::vector<size_t>> &groups, const std::vector<double> &offsets,
+                                      std::vector<ShellLevels> &levels) {
+        for (size_t group = 0; group < groups.size(); ++ group) {
+            std::vector<const ShellTaperProfile*> profiles(field.m_zones.size(), nullptr);
+            for (const size_t idx : groups[group])
+                if (const ShellDepthField::ZoneField &zone = field.m_zones[idx]; zone.active() && zone.profile(side).active())
+                    profiles[idx] = &zone.profile(side);
+            levels[group] = threshold(raster, profiles, offsets);
+        }
+    };
+    by_group(ShellSide::Top, top_groups, top_offsets, out.first);
+    by_group(ShellSide::Bottom, bottom_groups, bottom_offsets, out.second);
     return out;
+}
+
+LayerShellLevels make_layer_shell_levels(const ShellDepthField &field, const BoundingBox &extents, double z, const std::vector<double> &top_offsets,
+                                         const std::vector<double> &bottom_offsets)
+{
+    std::vector<std::vector<size_t>> all(1);
+    for (size_t idx = 0; idx < field.m_zones.size(); ++ idx)
+        all.front().emplace_back(idx);
+    auto [top, bottom] = make_layer_shell_levels_by_group(field, extents, z, top_offsets, bottom_offsets, all, all);
+    return { std::move(top.front()), std::move(bottom.front()) };
 }
 
 namespace {
 
 // The regions of the part whose top (bottom) surfaces a modifier's shell taper applies to, in each height range: those of the
-// part whose shell there is the one the taper returns to, those of the modifier, and their painted copies.
-std::vector<WallTaperRegion> shell_taper_regions(const PrintObject &object, const ModelVolume *modifier, const ModelVolume *part, bool top,
-                                                 int base_layers, double base_thickness)
+// part whose shell there is the one the taper returns to, among them the modifier's regions keyed to it, and their painted
+// copies. A modifier's region keyed to another shell, over another modifier, belongs to the zone tapering back to that one.
+std::vector<WallTaperRegion> shell_taper_regions(const PrintObject &object, const ModelVolume *part, bool top, int base_layers, double base_thickness)
 {
     std::vector<WallTaperRegion> out;
     for (const PrintObjectRegions::LayerRangeRegions &range : object.shared_regions()->layer_ranges) {
@@ -387,7 +407,7 @@ std::vector<WallTaperRegion> shell_taper_regions(const PrintObject &object, cons
             const ShellCounts counts    = volume_region.region->shell_default_counts();
             const int         layers    = top ? counts.top_layers : counts.bottom_layers;
             const double      thickness = layers > 0 ? (top ? counts.top_thickness : counts.bottom_thickness) : 0.;
-            if (volume_region.model_volume == modifier || (layers == base_layers && thickness == base_thickness))
+            if (layers == base_layers && thickness == base_thickness)
                 applies[volume_region.region->print_object_region_id()] = 1;
         }
         for (const PrintObjectRegions::PaintedRegion &painted : range.painted_regions)
@@ -403,27 +423,25 @@ std::vector<WallTaperRegion> shell_taper_regions(const PrintObject &object, cons
     return out;
 }
 
-// The slices of the layer of the regions that no zone reaching it applies to on the side, see ShellTaperProfile::regions.
-Polygons excluded_from_levels(const std::vector<const ShellTaperProfile*> &profiles, const Layer &layer)
+bool applies_to(const std::vector<WallTaperRegion> &regions, int region, double z)
+{
+    return std::any_of(regions.begin(), regions.end(), [region, z](const WallTaperRegion &r) { return r.region == region && z >= r.z_min && z <= r.z_max; });
+}
+
+// The slices of the layer of the regions the zones with these regions do not apply to, see ShellTaperProfile::regions.
+Polygons excluded_from_levels(const std::vector<WallTaperRegion> &regions, const Layer &layer)
 {
     Polygons out;
-    bool     first = true;
-    for (const ShellTaperProfile *profile : profiles) {
-        if (profile == nullptr)
-            continue;
-        Polygons excluded;
-        for (const LayerRegion *layerm : layer.regions()) {
-            const int id = layerm->region().print_object_region_id();
-            if (std::none_of(profile->regions.begin(), profile->regions.end(), [id, z = layer.slice_z](const WallTaperRegion &r) {
-                    return r.region == id && z >= r.z_min && z <= r.z_max; }))
-                polygons_append(excluded, to_polygons(layerm->slices.surfaces));
-        }
-        out   = first ? union_(excluded) : intersection(out, excluded);
-        first = false;
-        if (out.empty())
-            break;
-    }
+    for (const LayerRegion *layerm : layer.regions())
+        if (! applies_to(regions, layerm->region().print_object_region_id(), layer.slice_z))
+            polygons_append(out, to_polygons(layerm->slices.surfaces));
     return out;
+}
+
+bool same_regions(const std::vector<WallTaperRegion> &lhs, const std::vector<WallTaperRegion> &rhs)
+{
+    return std::equal(lhs.begin(), lhs.end(), rhs.begin(), rhs.end(), [](const WallTaperRegion &l, const WallTaperRegion &r) {
+        return l.region == r.region && l.z_min == r.z_min && l.z_max == r.z_max; });
 }
 
 } // namespace
@@ -433,6 +451,24 @@ std::vector<LayerShellLevels> make_shell_levels(const ShellDepthField &field, co
     const auto                    layers  = object.layers();
     const ShellRule               top     = field.deepest(ShellSide::Top);
     const ShellRule               bottom  = field.deepest(ShellSide::Bottom);
+    // The active zones of each side grouped by the regions they apply to: the zones on one part tapering back to one shell.
+    std::vector<std::vector<size_t>> groups[2];
+    std::vector<const std::vector<WallTaperRegion>*> group_regions[2];
+    for (const ShellSide side : { ShellSide::Top, ShellSide::Bottom }) {
+        const size_t s = side == ShellSide::Top ? 0 : 1;
+        for (size_t idx = 0; idx < field.m_zones.size(); ++ idx)
+            if (const ShellDepthField::ZoneField &zone = field.m_zones[idx]; zone.active() && zone.profile(side).active()) {
+                const std::vector<WallTaperRegion> &regions = zone.profile(side).regions;
+                auto it = std::find_if(group_regions[s].begin(), group_regions[s].end(),
+                                       [&regions](const std::vector<WallTaperRegion> *group) { return same_regions(*group, regions); });
+                if (it == group_regions[s].end()) {
+                    group_regions[s].emplace_back(&regions);
+                    groups[s].emplace_back();
+                    it = std::prev(group_regions[s].end());
+                }
+                groups[s][size_t(it - group_regions[s].begin())].emplace_back(idx);
+            }
+    }
     std::vector<LayerShellLevels> out(layers.size());
     tbb::parallel_for(tbb::blocked_range<size_t>(0, layers.size()), [&](const tbb::blocked_range<size_t> &range) {
         for (size_t i = range.begin(); i < range.end(); ++ i) {
@@ -457,26 +493,67 @@ std::vector<LayerShellLevels> make_shell_levels(const ShellDepthField &field, co
                     break;
                 bottom_offsets.emplace_back(dz);
             }
-            out[i] = make_layer_shell_levels(field, extents, layer.slice_z, top_offsets, bottom_offsets);
+            // Each group's levels, left out of the regions it does not apply to, so that they keep their own shell or another
+            // group's. The groups apply to different regions, so their levels lie side by side.
+            auto by_group = make_layer_shell_levels_by_group(field, extents, layer.slice_z, top_offsets, bottom_offsets, groups[0], groups[1]);
             for (const ShellSide side : { ShellSide::Top, ShellSide::Bottom }) {
-                ShellLevels &levels = side == ShellSide::Top ? out[i].top : out[i].bottom;
-                if (levels.empty())
-                    continue;
-                std::vector<const ShellTaperProfile*> profiles;
-                for (const ShellDepthField::ZoneField &zone : field.m_zones)
-                    if (zone.active() && zone.profile(side).active() && zone.distance.reach().min().z() <= layer.print_z &&
-                        zone.distance.reach().max().z() >= layer.bottom_z())
-                        profiles.emplace_back(&zone.profile(side));
-                if (const Polygons excluded = excluded_from_levels(profiles, layer); ! excluded.empty()) {
-                    levels.reach = diff(levels.reach, excluded);
-                    for (Polygons &level : levels.level)
-                        level = diff(level, excluded);
-                    while (! levels.level.empty() && levels.level.back().empty())
-                        levels.level.pop_back();
+                const size_t              s      = side == ShellSide::Top ? 0 : 1;
+                std::vector<ShellLevels> &pieces = s == 0 ? by_group.first : by_group.second;
+                ShellLevels              &levels = s == 0 ? out[i].top : out[i].bottom;
+                for (size_t group = 0; group < pieces.size(); ++ group) {
+                    ShellLevels &piece = pieces[group];
+                    if (piece.empty())
+                        continue;
+                    const Polygons excluded = excluded_from_levels(*group_regions[s][group], layer);
+                    polygons_append(levels.reach, excluded.empty() ? std::move(piece.reach) : diff(piece.reach, excluded));
+                    if (levels.level.size() < piece.level.size())
+                        levels.level.resize(piece.level.size());
+                    for (size_t k = 0; k < piece.level.size(); ++ k)
+                        polygons_append(levels.level[k], excluded.empty() ? std::move(piece.level[k]) : diff(piece.level[k], excluded));
                 }
+                if (pieces.size() > 1) {
+                    levels.reach = union_(levels.reach);
+                    for (Polygons &level : levels.level)
+                        level = union_(level);
+                }
+                while (! levels.level.empty() && levels.level.back().empty())
+                    levels.level.pop_back();
+                if (levels.reach.empty())
+                    levels.level.clear();
             }
         }
     });
+    return out;
+}
+
+std::vector<ShellCounts> shell_projection_counts(const ShellDepthField &field, const PrintObject &object)
+{
+    std::vector<ShellCounts> out;
+    for (size_t id = 0; id < object.num_printing_regions(); ++ id) {
+        const PrintRegion       &region = object.printing_region(id);
+        const PrintRegionConfig &config = region.config();
+        ShellCounts &counts = out.emplace_back(ShellCounts{ config.top_shell_layers.value, config.top_shell_thickness.value,
+                                                            config.bottom_shell_layers.value, config.bottom_shell_thickness.value });
+        // With interface shells a region's own top and bottom surfaces inside the part, which no zone reaches, are its own.
+        if (object.config().interface_shells.value)
+            continue;
+        const ShellCounts defaults = region.shell_default_counts();
+        for (const ShellDepthField::ZoneField &zone : field.m_zones) {
+            if (! zone.active())
+                continue;
+            auto tapers = [&zone, id](const ShellTaperProfile &profile) {
+                return profile.active() && std::any_of(profile.regions.begin(), profile.regions.end(), [id](const WallTaperRegion &r) { return r.region == int(id); });
+            };
+            if (tapers(zone.top)) {
+                counts.top_layers    = defaults.top_layers;
+                counts.top_thickness = defaults.top_thickness;
+            }
+            if (tapers(zone.bottom)) {
+                counts.bottom_layers    = defaults.bottom_layers;
+                counts.bottom_thickness = defaults.bottom_thickness;
+            }
+        }
+    }
     return out;
 }
 
@@ -484,9 +561,10 @@ std::shared_ptr<const ShellDepthField> build_shell_depth_field(const PrintObject
 {
     const double layer_height = object.config().layer_height.value;
 
-    // One zone per modifier and part. A modifier nested in another one has a region over the part and one over the outer
-    // modifier's region; the latter comes later and wins, so its base is the outer modifier's shell.
-    using ModifierOnPart = std::pair<const ModelVolume*, const ModelVolume*>;
+    // One zone per modifier, part and the shell it tapers back to on each side. A modifier nested in another one has a region
+    // over the part and one over the outer modifier's region, keyed to different shells: each gets its own zone, applying
+    // to the regions with its shell, see shell_taper_regions().
+    using ModifierOnPart = std::tuple<const ModelVolume*, const ModelVolume*, int, double, int, double>;
     std::map<ModifierOnPart, ShellTaperZone> candidates;
     const PrintRegion                       *first_part_region = nullptr;
     for (const PrintObjectRegions::LayerRangeRegions &range : object.shared_regions()->layer_ranges)
@@ -508,12 +586,13 @@ std::shared_ptr<const ShellDepthField> build_shell_depth_field(const PrintObject
                 zone.bottom = { key.bottom_base_layers, key.bottom_base_thickness, config.bottom_shell_layers.value,
                                 config.bottom_shell_layers.value > 0 ? config.bottom_shell_thickness.value : 0.,
                                 shell_taper_ratio(*modifier.model_volume, config, false), layer_height };
-            candidates[{ modifier.model_volume, part.model_volume }] = std::move(zone);
+            candidates[{ modifier.model_volume, part.model_volume, key.top_base_layers, key.top_base_thickness, key.bottom_base_layers,
+                         key.bottom_base_thickness }] = std::move(zone);
         }
     for (auto &[volumes, zone] : candidates)
         for (ShellTaperProfile *profile : { &zone.top, &zone.bottom })
             if (profile->taper_ratio > 0.)
-                profile->regions = shell_taper_regions(object, volumes.first, volumes.second, profile == &zone.top, profile->base_layers,
+                profile->regions = shell_taper_regions(object, std::get<1>(volumes), profile == &zone.top, profile->base_layers,
                                                        profile->base_thickness);
 
     std::vector<const ModelVolume*>   parts;
@@ -522,13 +601,14 @@ std::shared_ptr<const ShellDepthField> build_shell_depth_field(const PrintObject
     for (auto &[volumes, zone] : candidates) {
         if (! zone.top.active() && ! zone.bottom.active())
             continue;
-        auto it_part = std::find(parts.begin(), parts.end(), volumes.second);
+        const ModelVolume *part    = std::get<1>(volumes);
+        auto               it_part = std::find(parts.begin(), parts.end(), part);
         zone.part = size_t(it_part - parts.begin());
         if (it_part == parts.end()) {
-            parts.emplace_back(volumes.second);
-            part_meshes.emplace_back(sliced_volume_mesh(object, *volumes.second));
+            parts.emplace_back(part);
+            part_meshes.emplace_back(sliced_volume_mesh(object, *part));
         }
-        zone.mesh = sliced_volume_mesh(object, *volumes.first);
+        zone.mesh = sliced_volume_mesh(object, *std::get<0>(volumes));
         zones.emplace_back(std::move(zone));
     }
     if (zones.empty())

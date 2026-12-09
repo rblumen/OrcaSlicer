@@ -47,7 +47,7 @@ the part's linearly in the geodesic distance d from the zone's boundary:
     n(d) = n1 - (n1 - n0) * t,    T(d) = T1 - (T1 - T0) * t,    t = clamp(d / L_s, 0, 1)
     L_s  = |D1 - D0| * rho_s
 
-D is the shell's depth at the object's largest layer height. Where n and T move in
+D is the shell's depth at the object's nominal layer height. Where n and T move in
 opposite directions, the rule of the thinner end also holds, so the shell never
 dips below both ends mid-taper. Interpolating the rule rather than a depth keeps
 the shell exactly the stock one inside the zone and beyond the taper, whatever
@@ -83,17 +83,24 @@ end where the levels put them.
 
 A modifier whose shell differs from its part's would build its own shell in its
 own region, with the step at its outline. `decide_shell_tapers()` keys the
-modifier's region with the part's shell (`TaperKey`), and
-`PrintRegion::shell_default_counts()` gives the part's shell where the region is
-tapered, so the stock rule outside every reach builds the part's shell. A
-modifier with the same shell as its part needs nothing and is not keyed.
+modifier's region with the shell of the region it modifies (`TaperKey`), and
+`PrintRegion::shell_default_counts()` gives that shell, so the stock rule outside
+every reach builds it. `shell_projection_counts()` uses it only on a side whose
+taper changes something: a modifier with the same shell as its part needs
+nothing and is not keyed, and one whose shell differs but is as deep at the
+nominal layer height keeps its own, as with the Default transition. With
+Interface shells every region keeps its own outside the reach, since a
+modifier's own top and bottom faces inside the part lie there.
 
-Each zone acts only on the regions of its part whose shell is the one it returns
-to, and on the modifier's own, in each height range (`ShellTaperProfile::regions`),
-including painted copies of them. The surfaces of other regions, such as another
-part, or a height range where the part has another shell, keep their own shell
-where they lie within reach. Where zones with different regions overlap, a
-region either one applies to is tapered.
+A modifier nested in another one has a region over each, keyed to different
+shells, and gets a zone for each: one tapering back to the outer modifier's
+shell, one to the part's. Each zone acts only on the regions of its part whose
+shell is the one it returns to, the modifier's regions keyed to it among them,
+in each height range (`ShellTaperProfile::regions`), including painted copies
+of them. The zones applying to the same regions are thresholded together, and
+their levels are left out of every other region's surfaces, which keep their
+own shell or take that of the zones applying to them, such as another part's,
+or a height range where the part has another shell.
 
 ## Constraints
 

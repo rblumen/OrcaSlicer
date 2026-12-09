@@ -790,11 +790,12 @@ private:
     // Has any support (not counting the raft).
     void detect_surfaces_type();
     void process_external_surfaces();
-    // Orca: shell_levels are the shell taper levels of every layer, see make_shell_levels(), empty without a shell depth field.
-    void discover_vertical_shells(const std::vector<LayerShellLevels> &shell_levels);
+    // Orca: shell_levels are the shell taper levels of every layer, see make_shell_levels(), and shell_counts the shell each
+    // region is projected with outside their reach, see shell_projection_counts(); both empty without a shell depth field.
+    void discover_vertical_shells(const std::vector<LayerShellLevels> &shell_levels, const std::vector<ShellCounts> &shell_counts);
     void bridge_over_infill();
     void clip_fill_surfaces();
-    void discover_horizontal_shells(const std::vector<LayerShellLevels> &shell_levels);
+    void discover_horizontal_shells(const std::vector<LayerShellLevels> &shell_levels, const std::vector<ShellCounts> &shell_counts);
     void combine_infill();
     void _generate_support_material();
     FillAdaptive::RegionOctrees prepare_adaptive_infill_data(

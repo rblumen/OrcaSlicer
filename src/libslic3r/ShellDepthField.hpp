@@ -63,6 +63,8 @@ namespace Slic3r {
 
 class PrintObject;
 struct LayerShellLevels;
+struct ShellCounts;
+struct ShellLevels;
 
 enum class ShellSide { Top, Bottom };
 
@@ -101,8 +103,9 @@ struct ShellTaperProfile
     double taper_ratio { 0. };
     // The nominal layer height h of the depths L_s is taken from, in mm.
     double layer_height { 0. };
-    // The regions whose surfaces the profile applies to, in each height range: those of the part with the shell n0, T0 and the
-    // modifier's own, and painted copies of them. The surfaces of other regions keep their own shell, see make_shell_levels().
+    // The regions whose surfaces the profile applies to, in each height range: those of the part with the shell n0, T0, among
+    // them the modifier's regions keyed to it, and painted copies of them. The surfaces of other regions keep their own shell,
+    // see make_shell_levels().
     std::vector<WallTaperRegion> regions;
 
     // D0 and D1 in mm.
@@ -174,7 +177,12 @@ private:
     ShellDepthField() = default;
     friend LayerShellLevels make_layer_shell_levels(const ShellDepthField &field, const BoundingBox &extents, double z,
                                                     const std::vector<double> &top_offsets, const std::vector<double> &bottom_offsets);
+    friend std::pair<std::vector<ShellLevels>, std::vector<ShellLevels>> make_layer_shell_levels_by_group(
+        const ShellDepthField &field, const BoundingBox &extents, double z, const std::vector<double> &top_offsets,
+        const std::vector<double> &bottom_offsets, const std::vector<std::vector<size_t>> &top_groups,
+        const std::vector<std::vector<size_t>> &bottom_groups);
     friend std::vector<LayerShellLevels> make_shell_levels(const ShellDepthField &field, const PrintObject &object);
+    friend std::vector<ShellCounts> shell_projection_counts(const ShellDepthField &field, const PrintObject &object);
 
     std::vector<ZoneField> m_zones;
 };
@@ -207,11 +215,15 @@ struct LayerShellLevels
 LayerShellLevels make_layer_shell_levels(const ShellDepthField &field, const BoundingBox &extents, double z, const std::vector<double> &top_offsets,
                                          const std::vector<double> &bottom_offsets);
 
-// The levels of every layer of the object, in parallel. Empty for a layer no zone reaches. The surfaces of a region that no zone
-// reaching the layer applies to, see ShellTaperProfile::regions, are left out of the levels' reach, so that they keep their own
-// shell. Where zones that apply to different regions overlap, a zone may still act on the surfaces of a region it does not
-// apply to.
+// The levels of every layer of the object, in parallel. Empty for a layer no zone reaches. The zones applying to the same
+// regions, see ShellTaperProfile::regions, are thresholded together, and their levels are left out of the surfaces of the
+// other regions, which keep their own shell or that of the zones applying to them.
 std::vector<LayerShellLevels> make_shell_levels(const ShellDepthField &field, const PrintObject &object);
+// The shell layers and thicknesses each region of the object, by print_object_region_id(), is projected with where no zone
+// decides: PrintRegion::shell_default_counts() on a side some active zone applies to the region on, otherwise its own. A
+// modifier region with a tapered shell thus takes the shell of the region it modifies, unless its taper changes nothing.
+// With interface shells every region's own, as the surfaces outside the zones' reach are then each region's own.
+std::vector<ShellCounts> shell_projection_counts(const ShellDepthField &field, const PrintObject &object);
 
 // The shell depth field of the object, fed by every modifier region with a tapered top or bottom shell. nullptr if there is
 // none, or none changes a shell on the surface of a part. The tapers are the same in every height range, see

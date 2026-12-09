@@ -31,7 +31,6 @@
 #include "TriangleMeshSlicer.hpp"
 #include "Utils.hpp"
 #include "ShellDepthField.hpp"
-#include "ShellDepthField.hpp"
 #include "WallBand.hpp"
 #include "WallThicknessField.hpp"
 #include "Fill/FillAdaptive.hpp"
@@ -798,13 +797,16 @@ void PrintObject::prepare_infill()
     // Orca: the shells of modifiers with a tapered shell, see ShellDepthField.hpp, thresholded per layer, which both shell
     // projections below clip with. Without a field the levels are empty and both run the stock code.
     std::vector<LayerShellLevels> shell_levels;
+    std::vector<ShellCounts>      shell_counts;
     if (shell_taper_active(m_print->config()))
-        if (const std::shared_ptr<const ShellDepthField> field = build_shell_depth_field(*this); field)
+        if (const std::shared_ptr<const ShellDepthField> field = build_shell_depth_field(*this); field) {
             shell_levels = make_shell_levels(*field, *this);
+            shell_counts = shell_projection_counts(*field, *this);
+        }
     m_print->throw_if_canceled();
 
     // Add solid fills to ensure the shell vertical thickness.
-    this->discover_vertical_shells(shell_levels);
+    this->discover_vertical_shells(shell_levels, shell_counts);
     m_print->throw_if_canceled();
 
     // Debugging output.
@@ -827,7 +829,7 @@ void PrintObject::prepare_infill()
     //FIXME Vojtech: Is this a good place to add supporting infills below sloping perimeters?
     // Orca: Brought this function call before the process_external_surfaces, to allow bridges over holes to expand more than
     // one perimeter. Example of this is the bridge over the benchy lettering.
-    this->discover_horizontal_shells(shell_levels);
+    this->discover_horizontal_shells(shell_levels, shell_counts);
     m_print->throw_if_canceled();
 
 #ifdef SLIC3R_DEBUG_SLICE_PROCESSING
@@ -2712,13 +2714,12 @@ void PrintObject::process_external_surfaces()
     BOOST_LOG_TRIVIAL(debug) << "Processing external surfaces in parallel - end";
 }
 
-// Orca: The shell layers and thicknesses a region's shells are projected with where no shell taper decides: with shell taper
-// levels its default ones, so that a modifier region with a tapered shell takes the shell of the region it modifies there,
-// otherwise its own, as stock.
-static ShellCounts projection_shell_counts(const PrintRegion &region, bool has_shell_levels)
+// Orca: The shell layers and thicknesses a region's shells are projected with where no shell taper decides: with a shell depth
+// field those shell_projection_counts() gives, otherwise its own, as stock.
+static ShellCounts projection_shell_counts(const PrintRegion &region, const std::vector<ShellCounts> &shell_counts)
 {
-    if (has_shell_levels)
-        return region.shell_default_counts();
+    if (! shell_counts.empty())
+        return shell_counts[region.print_object_region_id()];
     const PrintRegionConfig &config = region.config();
     return { config.top_shell_layers.value, config.top_shell_thickness.value, config.bottom_shell_layers.value, config.bottom_shell_thickness.value };
 }
@@ -2741,7 +2742,7 @@ static size_t max_shell_levels(const std::vector<LayerShellLevels> &shell_levels
     return out;
 }
 
-void PrintObject::discover_vertical_shells(const std::vector<LayerShellLevels> &shell_levels)
+void PrintObject::discover_vertical_shells(const std::vector<LayerShellLevels> &shell_levels, const std::vector<ShellCounts> &shell_counts)
 {
     PROFILE_FUNC();
 
@@ -2866,13 +2867,13 @@ void PrintObject::discover_vertical_shells(const std::vector<LayerShellLevels> &
         Polygons        shell;
         Polygons        holes;
     };
-    // Orca: With shell taper levels a region is projected with its default counts, and the levels part depends on no
-    // region, so a modifier region with a tapered shell shares the accumulation of the region it modifies.
-    const bool   has_shell_levels  = ! shell_levels.empty();
+    // Orca: With shell taper levels a modifier region with a tapered shell is projected with the counts of the region it
+    // modifies, see shell_projection_counts(), and the levels part depends on no region, so it shares that region's
+    // accumulation.
     const size_t max_top_levels    = max_shell_levels(shell_levels, ShellSide::Top);
     const size_t max_bottom_levels = max_shell_levels(shell_levels, ShellSide::Bottom);
-    const auto shell_counts = [has_shell_levels](const LayerRegion *layerm) {
-        return projection_shell_counts(layerm->region(), has_shell_levels);
+    const auto region_counts = [&shell_counts](const LayerRegion *layerm) {
+        return projection_shell_counts(layerm->region(), shell_counts);
     };
     const auto accumulation_key = [](const ShellCounts &counts, const LayerRegion *layerm) {
         return AccumulationKey{ double(counts.top_layers), counts.top_thickness,
@@ -3010,18 +3011,18 @@ void PrintObject::discover_vertical_shells(const std::vector<LayerShellLevels> &
                 if (this->printing_region(region_id).config().ensure_vertical_shell_thickness.value != evstAll)
                     continue;
                 const LayerRegion    *layerm = m_layers[idx_layer]->m_regions[region_id];
-                const AccumulationKey key    = accumulation_key(shell_counts(layerm), layerm);
+                const AccumulationKey key    = accumulation_key(region_counts(layerm), layerm);
                 if (std::none_of(accumulations.begin(), accumulations.end(), [&key](const ShellAccumulation &a) { return a.key == key; })) {
                     todo.push_back({ idx_layer, accumulations.size(), region_id });
                     accumulations.push_back({ key, {}, {} });
                 }
             }
         }
-        tbb::parallel_for(size_t(0), todo.size(), [this, &todo, &shell_accumulations, &accumulate_shell, &shell_counts](size_t i) {
+        tbb::parallel_for(size_t(0), todo.size(), [this, &todo, &shell_accumulations, &accumulate_shell, &region_counts](size_t i) {
             m_print->throw_if_canceled();
             const LayerRegion *layerm = m_layers[todo[i][0]]->m_regions[todo[i][2]];
             ShellAccumulation &out    = shell_accumulations[todo[i][0]][todo[i][1]];
-            accumulate_shell(todo[i][0], shell_counts(layerm), layerm, out.shell, out.holes);
+            accumulate_shell(todo[i][0], region_counts(layerm), layerm, out.shell, out.holes);
         });
         m_print->throw_if_canceled();
     }
@@ -3070,7 +3071,7 @@ void PrintObject::discover_vertical_shells(const std::vector<LayerShellLevels> &
         grain_size = 1;
         tbb::parallel_for(
             tbb::blocked_range<size_t>(0, num_layers, grain_size),
-            [this, region_id, &shell_accumulations, &accumulation_key, &accumulate_shell, &shell_counts]
+            [this, region_id, &shell_accumulations, &accumulation_key, &accumulate_shell, &region_counts]
             (const tbb::blocked_range<size_t>& range) {
                 // printf("discover_vertical_shells from %d to %d\n", range.begin(), range.end());
                 for (size_t idx_layer = range.begin(); idx_layer < range.end(); ++ idx_layer) {
@@ -3119,7 +3120,7 @@ void PrintObject::discover_vertical_shells(const std::vector<LayerShellLevels> &
                         }
                     }
 #endif /* SLIC3R_DEBUG_SLICE_PROCESSING */
-                    const ShellCounts     counts = shell_counts(layerm);
+                    const ShellCounts     counts = region_counts(layerm);
                     const AccumulationKey key    = accumulation_key(counts, layerm);
                     const ShellAccumulation *reused = shell_accumulations.empty() ? nullptr :
                         [&]() -> const ShellAccumulation * {
@@ -5081,7 +5082,7 @@ void PrintObject::clip_fill_surfaces()
     }
 }
 
-void PrintObject::discover_horizontal_shells(const std::vector<LayerShellLevels> &shell_levels)
+void PrintObject::discover_horizontal_shells(const std::vector<LayerShellLevels> &shell_levels, const std::vector<ShellCounts> &shell_counts)
 {
     BOOST_LOG_TRIVIAL(trace) << "discover_horizontal_shells()";
 
@@ -5108,7 +5109,7 @@ void PrintObject::discover_horizontal_shells(const std::vector<LayerShellLevels>
             coordf_t bottom_z = layer->bottom_z();
             // Orca: With shell taper levels, see discover_vertical_shells(), the stock rule projects the surfaces of this
             // layer only outside the reach of the layer's levels, and inside it the level of the distance does.
-            const ShellCounts counts = projection_shell_counts(layerm->region(), ! shell_levels.empty());
+            const ShellCounts counts = projection_shell_counts(layerm->region(), shell_counts);
             for (size_t idx_surface_type = 0; idx_surface_type < 3; ++ idx_surface_type) {
                 m_print->throw_if_canceled();
                 SurfaceType type = (idx_surface_type == 0) ? stTop : (idx_surface_type == 1) ? stBottom : stBottomBridge;
