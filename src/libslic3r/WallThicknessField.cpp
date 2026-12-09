@@ -50,7 +50,7 @@ std::shared_ptr<const WallThicknessField> WallThicknessField::build(const std::v
             distance_params.surface_tolerance = params.surface_tolerance;
             distance_params.inside_limit      = max_shift_fraction * in.taper_ratio * params.bead_width;
             distance_params.outside_limit     = std::abs(in.wall_loops - in.base_wall_loops) * in.taper_ratio * params.bead_width + distance_params.inside_limit;
-            zone.distance = SurfaceZoneDistance::build(parts[in.part], in.mesh, distance_params);
+            zone.distance = SurfaceZoneDistance::build(parts[in.part], in.mesh, distance_params, in.original < 0 ? nullptr : &parts[in.original]);
         }
     });
     if (std::none_of(field->m_zones.begin(), field->m_zones.end(), [](const ZoneField &zone) { return zone.active(); }))

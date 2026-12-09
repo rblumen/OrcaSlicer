@@ -73,6 +73,47 @@ distances arriving by two routes meet, such as behind the corner of a hole.
 The field is built once per object and then only queried, from any number of
 threads.
 
+## The solid the distance is measured on
+
+The walls a zone tapers run around the outline of the regions that share them,
+which is not always the part's surface: a negative volume cuts a hole whose walls
+are on its own surface, a modifier with walls of its own takes what lies inside it
+from the shared walls and gets walls of its own, and the walls of a modifier with
+walls of its own that a tapered modifier is nested in run around that modifier. So
+the distance is measured on the solid of the shared walls, one per part and
+volume whose walls are shared (`group_solid()` in `WallBand.cpp`): the part, clipped
+to that volume and the modifiers it is nested in, less the volumes that take
+from it, each less what inside it keeps the shared walls. `taper_solid()` reads
+them off the volume regions as slicing assigns the slices
+(`slices_to_regions()`): a negative volume or a later part clips all before
+it, and a modifier takes what lies inside it from the regions it has a region
+over. Only volumes whose boxes reach the part and the zones' reach are taken, so
+with nothing within reach the solid is the part's own mesh and the taper is
+exactly that of the part.
+
+The solid is built with CGAL's corefinement booleans. A mesh that does not bound a
+volume as it is, such as an open mesh, one with flipped faces or unwelded
+triangles, is first repaired as Fix Model does (`repair_mesh()`), and shells
+crossing each other, which the repair leaves apart, are united, as slicing unites
+them. Faces meant to be flush with the part's, such as the ends of a hole through
+it, are a hair off them once the meshes are transformed in single precision, and
+the exact boolean would leave a skin of the part across them; so the volumes are
+grown by 5 µm along their normals first, far below what the slices or the
+distance's lookup can tell.
+
+Where a cut keeps a piece of the solid's surface apart from the zone's boundary,
+the solve does not reach it. There the straight-line distance would carry the taper
+through the material across the cut, so the piece gets the wall count of its side
+of the boundary instead. Only a piece on a shell of the part that the boundary does
+not reach at all keeps the straight-line distance, as without cuts.
+
+If the solid cannot be built, because a mesh cannot be made to bound a volume, the
+boolean fails, the volumes that make it up differ between height ranges, or a
+painted modifier, which has no mesh of its own, takes from the shared walls, the
+distance is measured on the part's own mesh. The walls around the volumes cut from
+it then keep the part's wall count, also inside the zone, and a warning reports
+such volumes within reach of the taper, by bounding boxes.
+
 ## The region merge
 
 A modifier region with a tapered wall must share the walls of its part, or
@@ -197,12 +238,6 @@ The regions of a band share their walls, so there only what nothing covers count
   skipping the taper only on the layers where the option acts.
 - **Per-part gradients.** A modifier whose part is kept apart by a per-part
   mixed-filament gradient falls back to Default, with a warning.
-- **The part's own mesh.** The distance is measured on the mesh of the part alone.
-  The walls around a hole or cut made by a negative volume, or around a modifier
-  with walls of its own, are not on it and keep the part's wall count, also inside
-  the zone. This is a valid use that is not handled yet; a warning reports such
-  volumes within reach of a taper, by bounding boxes. Handling them would mean
-  measuring on the part minus the volumes cut from its wall group.
 - **Closed meshes.** Zone membership uses winding numbers; a zone narrower than
   about the fine edge of the remesh may be missed.
 

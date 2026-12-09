@@ -585,6 +585,22 @@ TEST_CASE("Thickness is continuous onto a second shell the zone does not reach",
     }
 }
 
+// A slab through the plate at x = 12..13 cuts it in two, the zone on the part beyond it. Along the surface the zone does not
+// reach the near part; the straight line, 4 mm, would put it a third of the way down the 2 * 10 * 0.45 = 9 mm taper.
+TEST_CASE("A piece that a cut keeps apart from the zone has the base wall count", "[WallBand]")
+{
+    const indexed_triangle_set original = box_between(Vec3d(0., 0., 0.), Vec3d(20., 20., 2.));
+    indexed_triangle_set       cut      = box_between(Vec3d(0., 0., 0.), Vec3d(12., 20., 2.));
+    its_merge(cut, box_between(Vec3d(13., 0., 0.), Vec3d(20., 20., 2.)));
+    WallTaperZone zone = taper_zone(box_between(Vec3d(15., -5., -1.), Vec3d(25., 25., 3.)), 2, 4, 10.);
+    zone.original      = 1;
+    const auto field = WallThicknessField::build({ cut, original }, { zone }, test_params());
+    REQUIRE(field);
+    CHECK_THAT(thickness_at(*field, Vec3d(11., 10., 2.), 0., 2 * W), WithinAbs(2 * W, 1e-6));
+    // The piece the zone is on tapers: 1 mm from the zone at x = 14.
+    CHECK(thickness_at(*field, Vec3d(14., 10., 2.), 0., 2 * W) > 3.5 * W);
+}
+
 TEST_CASE("A point further off the surface than the tolerance is out of the zone", "[WallBand]")
 {
     const auto field = build_on(make_plate(), { taper_zone(plate_cylinder(8.), 2, 4, 10.) });

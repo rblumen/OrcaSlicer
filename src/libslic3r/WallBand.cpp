@@ -6,11 +6,14 @@
 #include "Arachne/utils/ExtrusionLine.hpp"
 #include "BoundingBox.hpp"
 #include "ClipperUtils.hpp"
+#include "Exception.hpp"
 #include "ExPolygon.hpp"
 #include "Flow.hpp"
 #include "Geometry.hpp"
 #include "Layer.hpp"
 #include "Line.hpp"
+#include "MeshBoolean.hpp"
+#include "MeshRepair.hpp"
 #include "Model.hpp"
 #include "PerimeterGenerator.hpp"
 #include "Point.hpp"
@@ -31,6 +34,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstddef>
+#include <exception>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -40,6 +44,8 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#include <boost/log/trivial.hpp>
 
 namespace Slic3r {
 
@@ -245,7 +251,218 @@ void find_cuts(const PrintObject &object, const TaperHost &taper, const WallTape
         }
 }
 
+// The volumes whose meshes make up the solid a taper of a host's walls in a part is measured on.
+struct TaperSolid
+{
+    // The modifiers the host is nested in and the host, unless it is the part: the solid is the part clipped to them.
+    std::vector<const ModelVolume*>                               within;
+    // The volumes that take what lies inside them from the host's walls, each with the volumes inside it that keep it there.
+    std::map<const ModelVolume*, std::vector<const ModelVolume*>> cuts;
+    // False if the volumes differ between height ranges, or a painted modifier, which has no mesh of its own, takes from the
+    // host's walls.
+    bool                                                          valid { true };
+};
+
+// The solid of the host's walls in the part, as slices_to_regions() in PrintObjectSlice.cpp assigns the slices: a modifier
+// takes what lies inside it from the regions it has a region over, and a part or a negative volume from all that comes
+// before it. `regions` are those sharing the host's walls, see taper_regions().
+TaperSolid taper_solid(const PrintObject &object, const ModelVolume *part_volume, const ModelVolume *host_volume, const std::vector<WallTaperRegion> &regions)
+{
+    std::vector<std::pair<const PrintObjectRegions::LayerRangeRegions*, TaperSolid>> ranges;
+    for (const PrintObjectRegions::LayerRangeRegions &range : object.shared_regions()->layer_ranges) {
+        const std::vector<PrintObjectRegions::VolumeRegion> &volumes = range.volume_regions;
+        const int count = int(volumes.size());
+        auto shares = [&](int i) {
+            return volumes[i].region != nullptr && std::any_of(regions.begin(), regions.end(), [&](const WallTaperRegion &r) {
+                return r.region == volumes[i].region->print_object_region_id() && r.z_min == range.layer_height_range.first; });
+        };
+        int host = 0;
+        while (host < count && ! (volumes[host].model_volume == host_volume && volumes[range.part_of(host)].model_volume == part_volume && shares(host)))
+            ++ host;
+        if (host == count)
+            continue;
+        const int part = range.part_of(host);
+        auto descends = [&volumes](int i, int ancestor) {
+            while (i >= 0 && i != ancestor)
+                i = volumes[i].parent;
+            return i == ancestor;
+        };
+        auto in_group = [&](int i) { return shares(i) && descends(i, host); };
+        // Whether the volume has a region over volume region `parent`, one without the host's walls unless `any`.
+        auto has_region_over = [&](const ModelVolume *volume, int parent, bool any) {
+            for (int i = parent + 1; i < count; ++ i)
+                if (volumes[i].model_volume == volume && volumes[i].parent == parent && (any || ! in_group(i)))
+                    return true;
+            return false;
+        };
+        TaperSolid &solid = ranges.emplace_back(&range, TaperSolid()).second;
+        auto cut = [&solid](const ModelVolume *volume) -> std::vector<const ModelVolume*>& {
+            solid.valid &= ! volume->is_painted_modifier();
+            return solid.cuts[volume];
+        };
+        auto keep = [](std::vector<const ModelVolume*> &kept, const ModelVolume *volume) {
+            if (std::find(kept.begin(), kept.end(), volume) == kept.end())
+                kept.emplace_back(volume);
+        };
+        std::vector<int> chain;
+        for (int i = host; i != part; i = volumes[i].parent) {
+            chain.emplace_back(i);
+            solid.within.emplace_back(volumes[i].model_volume);
+        }
+        for (int d = part + 1; d < count; ++ d) {
+            const PrintObjectRegions::VolumeRegion &volume = volumes[d];
+            if (volume.model_volume->is_negative_volume())
+                cut(volume.model_volume);
+            else if (volume.parent < 0) {
+                // A later part, but for its modifiers that share the host's walls.
+                if (! shares(d)) {
+                    std::vector<const ModelVolume*> &kept = cut(volume.model_volume);
+                    for (int i = d + 1; i < count; ++ i)
+                        if (range.part_of(i) == d && shares(i))
+                            keep(kept, volumes[i].model_volume);
+                }
+            } else if (range.part_of(d) != part || shares(d))
+                continue;
+            else if (in_group(volume.parent)) {
+                // A modifier with walls of its own. What lies inside it stays with the regions of the group it has no region
+                // over, or one sharing the host's walls, and with its modifiers that share them.
+                std::vector<const ModelVolume*> &kept = cut(volume.model_volume);
+                for (int s = 0; s < d; ++ s)
+                    if (in_group(s) && volumes[s].bbox->intersects(*volume.bbox) && ! has_region_over(volume.model_volume, s, false)) {
+                        // Then it takes nothing from the host, only from some of the regions within it.
+                        solid.valid &= s != host;
+                        keep(kept, volumes[s].model_volume);
+                    }
+                for (int i = d + 1; i < count; ++ i)
+                    if (in_group(i) && descends(i, d))
+                        keep(kept, volumes[i].model_volume);
+            } else
+                // An earlier modifier of a volume the host is nested in, which the host does not modify.
+                for (int c : chain)
+                    if (d < c && volume.parent == volumes[c].parent && volume.bbox->intersects(*volumes[c].bbox) &&
+                        ! has_region_over(volumes[c].model_volume, d, true))
+                        cut(volume.model_volume);
+        }
+    }
+    TaperSolid out;
+    if (ranges.empty())
+        return out;
+    out.within = ranges.front().second.within;
+    for (const auto &[range, solid] : ranges) {
+        out.valid &= solid.valid && solid.within == out.within;
+        out.cuts.insert(solid.cuts.begin(), solid.cuts.end());
+    }
+    for (const auto &[range, solid] : ranges)
+        for (const auto &[volume, kept] : out.cuts)
+            if (range->has_volume(volume->id())) {
+                const auto it = solid.cuts.find(volume);
+                out.valid &= it != solid.cuts.end() && it->second == kept;
+            }
+    return out;
+}
+
+// Faces meant to be flush with the part's, such as the ends of a hole through it, lie a hair off them once the meshes are
+// transformed in single precision, and the boolean, exact on what it is given, leaves a skin of the part across them, or a
+// sliver. Which faces were meant to be flush is not known, so rather than snap some, every volume is grown by this much, in
+// mm: far less than the slices or the distance's lookup tolerance can tell, and far more than single precision rounding.
+constexpr float FLUSH_TOLERANCE = 0.005f;
+
+// Whether the mesh is closed, outward oriented and free of self-intersections.
+bool bounds_volume(const indexed_triangle_set &its)
+{
+    namespace cgal = MeshBoolean::cgal;
+    const cgal::CGALMeshPtr mesh = cgal::triangle_mesh_to_cgal(its);
+    return ! cgal::empty(*mesh) && ! cgal::does_self_intersect(*mesh) && cgal::does_bound_a_volume(*mesh) && its_volume(its) > 0.f;
+}
+
+// The mesh as a solid that bounds a volume, repaired as Fix Model does if it does not, and its shells united if they cross.
+// Throws if it cannot be made one.
+indexed_triangle_set solid_mesh(const indexed_triangle_set &its)
+{
+    if (bounds_volume(its))
+        return its;
+    TriangleMesh repaired(its);
+    if (! repair_mesh(repaired))
+        throw Slic3r::RuntimeError("a mesh cannot be repaired");
+    if (bounds_volume(repaired.its))
+        return std::move(repaired.its);
+    // The repair keeps shells that cross each other apart, which slicing unites.
+    namespace cgal = MeshBoolean::cgal;
+    const std::vector<indexed_triangle_set> shells = its_split(repaired.its);
+    cgal::CGALMeshPtr united = cgal::triangle_mesh_to_cgal(shells.front());
+    for (size_t i = 1; i < shells.size(); ++ i)
+        cgal::plus(*united, *cgal::triangle_mesh_to_cgal(shells[i]));
+    indexed_triangle_set out = cgal::cgal_to_indexed_triangle_set(*united);
+    if (! bounds_volume(out))
+        throw Slic3r::RuntimeError("a mesh does not bound a volume");
+    return out;
+}
+
+// The mesh grown by `delta` along its vertex normals: each vertex moves by delta along every distinct normal of the faces
+// around it, which moves the faces of a box corner each by delta.
+indexed_triangle_set grown(indexed_triangle_set its, float delta)
+{
+    std::vector<std::vector<Vec3f>> normals(its.vertices.size());
+    for (size_t f = 0; f < its.indices.size(); ++ f) {
+        const Vec3f normal = its_face_normal(its, int(f));
+        for (int i = 0; i < 3; ++ i)
+            if (std::vector<Vec3f> &at = normals[its.indices[f][i]]; std::none_of(at.begin(), at.end(), [&normal](const Vec3f &n) { return n.dot(normal) > 0.9f; }))
+                at.emplace_back(normal);
+    }
+    for (size_t v = 0; v < its.vertices.size(); ++ v)
+        for (const Vec3f &normal : normals[v])
+            its.vertices[v] += delta * normal;
+    return its;
+}
+
 } // namespace
+
+std::optional<indexed_triangle_set> group_solid(const indexed_triangle_set &part, const std::vector<indexed_triangle_set> &within, const std::vector<SolidCut> &cuts)
+{
+    namespace cgal = MeshBoolean::cgal;
+    try {
+        cgal::CGALMeshPtr solid = cgal::triangle_mesh_to_cgal(solid_mesh(part));
+        for (const indexed_triangle_set &its : within)
+            cgal::intersect(*solid, *cgal::triangle_mesh_to_cgal(grown(solid_mesh(its), FLUSH_TOLERANCE)));
+        // Cuts whose boxes are clear of each other's are subtracted in one go.
+        std::vector<indexed_triangle_set>       batches;
+        std::vector<std::vector<BoundingBoxf3>> boxes;
+        for (const SolidCut &cut : cuts) {
+            indexed_triangle_set mesh = grown(solid_mesh(cut.mesh), FLUSH_TOLERANCE);
+            if (! cut.kept.empty()) {
+                cgal::CGALMeshPtr kept = cgal::triangle_mesh_to_cgal(mesh);
+                // Grown past the cut, so that faces they share do not leave a skin of it either.
+                for (const indexed_triangle_set &its : cut.kept)
+                    cgal::minus(*kept, *cgal::triangle_mesh_to_cgal(grown(solid_mesh(its), 2.f * FLUSH_TOLERANCE)));
+                if (! cgal::empty(*kept) && ! cgal::empty(*solid))
+                    cgal::minus(*solid, *kept);
+                continue;
+            }
+            const BoundingBoxf3 box = bounding_box(mesh);
+            size_t i = 0;
+            while (i < batches.size() && std::any_of(boxes[i].begin(), boxes[i].end(), [&box](const BoundingBoxf3 &b) { return b.intersects(box); }))
+                ++ i;
+            if (i == batches.size()) {
+                batches.emplace_back();
+                boxes.emplace_back();
+            }
+            its_merge(batches[i], mesh);
+            boxes[i].emplace_back(box);
+        }
+        for (const indexed_triangle_set &batch : batches)
+            if (! cgal::empty(*solid))
+                cgal::minus(*solid, *cgal::triangle_mesh_to_cgal(batch));
+        indexed_triangle_set out = cgal::cgal_to_indexed_triangle_set(*solid);
+        // An empty solid is valid: all of the part is cut away.
+        const double volume = its_volume(part);
+        if (! out.indices.empty() && (! cgal::does_bound_a_volume(*solid) || its_volume(out) > (1. + 1e-3) * std::abs(volume)))
+            throw Slic3r::RuntimeError("the result does not bound a volume");
+        return out;
+    } catch (const std::exception &ex) {
+        BOOST_LOG_TRIVIAL(warning) << "Tapered wall: the solid a taper is measured on cannot be built: " << ex.what();
+    }
+    return std::nullopt;
+}
 
 std::shared_ptr<const WallThicknessField> build_wall_thickness_field(const PrintObject &object, std::set<WallTaperCut> *cuts)
 {
@@ -267,30 +484,6 @@ std::shared_ptr<const WallThicknessField> build_wall_thickness_field(const Print
     if (modifier_regions.empty())
         return nullptr;
 
-    std::vector<const ModelVolume*>   parts;
-    std::vector<indexed_triangle_set> part_meshes;
-    std::vector<TaperHost>            tapers;
-    std::vector<WallTaperZone>        zones;
-    for (const auto &[taper, region] : modifier_regions) {
-        const auto it_part = std::find(parts.begin(), parts.end(), taper.part);
-        WallTaperZone zone;
-        zone.mesh            = sliced_volume_mesh(object, *taper.modifier);
-        zone.part            = size_t(it_part - parts.begin());
-        zone.base_wall_loops = region->taper_key().wall_base;
-        zone.wall_loops      = region->config().wall_loops.value;
-        zone.taper_ratio     = region->config().wall_transition_taper_ratio.value;
-        zone.regions         = taper_regions(object, taper, region->taper_key());
-        if (it_part == parts.end()) {
-            parts.emplace_back(taper.part);
-            part_meshes.emplace_back(sliced_volume_mesh(object, *taper.part));
-        }
-        tapers.emplace_back(taper);
-        zones.emplace_back(std::move(zone));
-    }
-
-    // TODO: the distance is measured on the part's own mesh, so the walls around holes cut by negative volumes, a valid use that
-    // is not handled yet, and around modifiers with walls of their own keep the part's wall count, also inside the zone. To
-    // handle them, measure on the part minus the volumes cut from its wall group. Until then they are reported in `cuts`.
     const PrintObjectConfig &config = object.config();
     WallThicknessFieldParams params;
     // The thicknesses are multiples of the spacing of the inner walls, as Arachne lays them.
@@ -301,10 +494,79 @@ std::shared_ptr<const WallThicknessField> build_wall_thickness_field(const Print
     params.surface_tolerance = WallThicknessField::contour_offset_fraction * params.bead_width +
         std::max({ config.elefant_foot_compensation.value, std::abs(config.xy_contour_compensation.value),
                    std::abs(config.xy_hole_compensation.value), 0.5 * object_max_layer_height(object) });
+
+    // The distance of a zone is measured on the solid of the walls it tapers, one per part and host, see taper_solid().
+    std::map<std::pair<const ModelVolume*, const ModelVolume*>, size_t> solids;
+    std::vector<TaperHost>     tapers;
+    std::vector<WallTaperZone> zones;
+    for (const auto &[taper, region] : modifier_regions) {
+        WallTaperZone zone;
+        zone.mesh            = sliced_volume_mesh(object, *taper.modifier);
+        zone.part            = solids.try_emplace({ taper.part, taper.host }, solids.size()).first->second;
+        zone.base_wall_loops = region->taper_key().wall_base;
+        zone.wall_loops      = region->config().wall_loops.value;
+        zone.taper_ratio     = region->config().wall_transition_taper_ratio.value;
+        zone.regions         = taper_regions(object, taper, region->taper_key());
+        tapers.emplace_back(taper);
+        zones.emplace_back(std::move(zone));
+    }
+    std::vector<indexed_triangle_set> part_meshes(solids.size());
+    // By solid, whether the walls around the volumes cut from it keep the part's wall count.
+    std::vector<char> cut_untapered(solids.size(), 0);
+    for (const auto &[volumes, idx] : solids) {
+        part_meshes[idx] = sliced_volume_mesh(object, *volumes.first);
+        // How far the zones on the solid reach: what is cut beyond does not matter.
+        BoundingBoxf3 reach;
+        const WallTaperZone *first = nullptr;
+        for (const WallTaperZone &zone : zones)
+            if (zone.part == idx) {
+                BoundingBoxf3 box = bounding_box(zone.mesh);
+                box.offset((std::abs(zone.wall_loops - zone.base_wall_loops) + WallThicknessField::max_shift_fraction) * zone.taper_ratio * params.bead_width +
+                           2. * params.surface_tolerance);
+                reach.merge(box);
+                if (first == nullptr)
+                    first = &zone;
+            }
+        const TaperSolid plan = taper_solid(object, volumes.first, volumes.second, first->regions);
+        if (! plan.valid) {
+            cut_untapered[idx] = 1;
+            continue;
+        }
+        const BoundingBoxf3 part_box = bounding_box(part_meshes[idx]);
+        // Touching boxes do not count.
+        auto overlap = [](const BoundingBoxf3 &a, const BoundingBoxf3 &b) { return ((a.max.cwiseMin(b.max) - a.min.cwiseMax(b.min)).array() > EPSILON).all(); };
+        std::vector<indexed_triangle_set> within;
+        std::vector<SolidCut>             cut_meshes;
+        for (const ModelVolume *volume : plan.within)
+            within.emplace_back(sliced_volume_mesh(object, *volume));
+        for (const auto &[volume, kept] : plan.cuts) {
+            indexed_triangle_set mesh = sliced_volume_mesh(object, *volume);
+            const BoundingBoxf3  box  = bounding_box(mesh);
+            if (! overlap(box, part_box) || ! overlap(box, reach))
+                continue;
+            SolidCut &cut = cut_meshes.emplace_back(SolidCut{ std::move(mesh), {} });
+            for (const ModelVolume *other : kept)
+                if (indexed_triangle_set other_mesh = sliced_volume_mesh(object, *other); overlap(bounding_box(other_mesh), box))
+                    cut.kept.emplace_back(std::move(other_mesh));
+        }
+        if (within.empty() && cut_meshes.empty())
+            continue;
+        std::optional<indexed_triangle_set> solid = group_solid(part_meshes[idx], within, cut_meshes);
+        if (! solid) {
+            cut_untapered[idx] = 1;
+            continue;
+        }
+        // The part itself tells the pieces the cuts keep apart from a zone from shells of the part the zone does not reach.
+        for (WallTaperZone &zone : zones)
+            if (zone.part == idx)
+                zone.original = int(part_meshes.size());
+        part_meshes.emplace_back(std::exchange(part_meshes[idx], std::move(*solid)));
+    }
+
     std::shared_ptr<const WallThicknessField> field = WallThicknessField::build(part_meshes, zones, params);
     if (field && cuts != nullptr)
         for (size_t i = 0; i < zones.size(); ++ i)
-            if (const std::optional<BoundingBoxf3> reach = field->reach(i); reach)
+            if (const std::optional<BoundingBoxf3> reach = field->reach(i); reach && cut_untapered[zones[i].part])
                 find_cuts(object, tapers[i], zones[i], *reach, *cuts);
     return field;
 }
