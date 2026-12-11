@@ -15,6 +15,8 @@
 #include "Polygon.hpp"
 #include "libslic3r.h"
 
+#include <admesh/stl.h>
+
 #include <algorithm>
 #include <functional>
 #include <memory>
@@ -115,8 +117,20 @@ struct WallBand
 // when t is its sample's base at every sample, so the caller can take the stock wall path unchanged.
 std::optional<WallBand> build_wall_band(const ExPolygon &island, const WallThicknessSampler &thickness, const WallBandParams &params);
 
-// A case of volumes that cut the walls a modifier tapers, around which the walls are not tapered: negative volumes, or else
-// modifiers with walls of their own.
+// A volume to subtract, less the volumes inside it that it leaves alone.
+struct SolidCut
+{
+    indexed_triangle_set              mesh;
+    std::vector<indexed_triangle_set> kept;
+};
+
+// The solid a taper is measured on, see build_wall_thickness_field(): `part` clipped to the `within` volumes, less the cuts.
+// A mesh that does not bound a volume is repaired first. Nothing if one cannot be made to, or the boolean fails.
+std::optional<indexed_triangle_set> group_solid(const indexed_triangle_set &part, const std::vector<indexed_triangle_set> &within,
+                                                const std::vector<SolidCut> &cuts);
+
+// A case of volumes that cut the walls a modifier tapers, around which the walls are not tapered because the solid the taper is
+// measured on cannot be built: negative volumes, or else modifiers with walls of their own.
 struct WallTaperCut
 {
     const ModelVolume *modifier;

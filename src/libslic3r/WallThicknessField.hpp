@@ -78,6 +78,8 @@ struct WallTaperZone
     double               taper_ratio { 10. };
     // The regions whose islands the zone and its taper apply to.
     std::vector<WallTaperRegion> regions;
+    // Index of the part's own mesh, if `part` is a solid cut from it, else -1. See SurfaceZoneDistance::build().
+    int                  original { -1 };
 };
 
 struct WallThicknessFieldParams

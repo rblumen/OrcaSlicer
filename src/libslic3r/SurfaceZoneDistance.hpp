@@ -74,7 +74,11 @@ public:
 
     // The zone `modifier` cuts out of `part`. Inactive if the modifier does not reach the part's
     // surface, or the part has no triangles near it.
-    static SurfaceZoneDistance build(const indexed_triangle_set &part, const indexed_triangle_set &modifier, const SurfaceZoneDistanceParams &params);
+    // `original` is the part's own mesh if `part` is a solid cut from it. The straight line distance then stands in only on a
+    // shell of the original the zone's boundary does not reach; a piece of the surface that only the cuts keep apart from the
+    // boundary gets the limit on its side of it.
+    static SurfaceZoneDistance build(const indexed_triangle_set &part, const indexed_triangle_set &modifier, const SurfaceZoneDistanceParams &params,
+                                     const indexed_triangle_set *original = nullptr);
 
     // Whether the modifier reaches the part's surface.
     bool active() const { return m_active; }
