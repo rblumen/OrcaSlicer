@@ -48,6 +48,8 @@
 #include <utility>
 #include <vector>
 
+#include <Eigen/Geometry>
+
 #include "test_helpers.hpp"
 
 using namespace Slic3r;
@@ -3532,9 +3534,9 @@ TEST_CASE("Painted regions on a taper have the walls of the regions they were pa
     CHECK(walls_across_side(*layer, 6.5) == 5);
 }
 
-// Both modifiers cover the part from z = 0.5 up, so that only the inner one's region is left there. A hole through it, away
-// from the zones on the part's outside, has the walls the part has, not those of the outer modifier.
-TEST_CASE("Away from its zones the walls of nested tapered modifiers covering the part have the part's wall count", "[Perimeters][WallTaper]")
+// Both modifiers cover the part from z = 0.5 up, so that only the inner one's region is left there. The walls of a hole through
+// it lie in both zones, the thicker of which wins.
+TEST_CASE("The walls of a hole through nested tapered modifiers covering the part have the thicker zone's wall count", "[Perimeters][WallTaper]")
 {
     Print print;
     Model model;
@@ -3552,24 +3554,23 @@ TEST_CASE("Away from its zones the walls of nested tapered modifiers covering th
     for (const LayerRegion *region : layer->regions())
         for (const Polyline &piece : intersection_pl(region->perimeters.as_polylines(), strip.polygon()))
             at.emplace_back(unscaled<double>(piece.first_point().x()));
-    CHECK(at.size() == 2);
+    CHECK(at.size() == 6);
 }
 
-// The taper is measured on the part's own mesh, so the walls around what is cut from it are not tapered.
-TEST_CASE("Volumes cut from the walls within reach of a taper are reported", "[Perimeters][WallTaper]")
+// The taper is measured on the solid cut from the part, so the walls around what is cut from it are tapered, without a warning.
+TEST_CASE("Volumes cut from the walls of a taper are not reported", "[Perimeters][WallTaper]")
 {
-    const std::string negative = "around negative volumes", modifiers = "around other modifiers with their own walls";
-    struct Variant { const char *name; ModelVolumeType type; DynamicPrintConfig config; Vec3d min; Vec3d max; std::string warning; };
+    struct Variant { const char *name; ModelVolumeType type; DynamicPrintConfig config; Vec3d min; Vec3d max; };
     const ModelVolumeType NEGATIVE = ModelVolumeType::NEGATIVE_VOLUME, MODIFIER = ModelVolumeType::PARAMETER_MODIFIER;
     const std::vector<Variant> variants {
-        { "negative volume in the zone", NEGATIVE, {}, Vec3d(16., 9., -1.), Vec3d(17., 11., 3.), negative },
-        { "negative volume on the taper", NEGATIVE, {}, Vec3d(10., 9., -1.), Vec3d(11., 11., 3.), negative },
-        { "negative volume out of reach", NEGATIVE, {}, Vec3d(1., 9., -1.), Vec3d(3., 11., 3.), {} },
-        { "negative volume touching the part", NEGATIVE, {}, Vec3d(16., -3., -1.), Vec3d(17., 0., 3.), {} },
-        { "Default modifier on the taper", MODIFIER, walls_of(3), Vec3d(10., 9., -1.), Vec3d(11., 11., 3.), modifiers },
-        { "Default modifier out of reach", MODIFIER, walls_of(3), Vec3d(1., 9., -1.), Vec3d(3., 11., 3.), {} },
-        { "Default modifier outside the part", MODIFIER, walls_of(3), Vec3d(16., -3., -1.), Vec3d(17., -1., 3.), {} },
-        { "modifier with the part's walls on the taper", MODIFIER, walls_of(2), Vec3d(10., 9., -1.), Vec3d(11., 11., 3.), {} },
+        { "negative volume in the zone", NEGATIVE, {}, Vec3d(16., 9., -1.), Vec3d(17., 11., 3.) },
+        { "negative volume on the taper", NEGATIVE, {}, Vec3d(10., 9., -1.), Vec3d(11., 11., 3.) },
+        { "negative volume out of reach", NEGATIVE, {}, Vec3d(1., 9., -1.), Vec3d(3., 11., 3.) },
+        { "negative volume touching the part", NEGATIVE, {}, Vec3d(16., -3., -1.), Vec3d(17., 0., 3.) },
+        { "Default modifier on the taper", MODIFIER, walls_of(3), Vec3d(10., 9., -1.), Vec3d(11., 11., 3.) },
+        { "Default modifier out of reach", MODIFIER, walls_of(3), Vec3d(1., 9., -1.), Vec3d(3., 11., 3.) },
+        { "Default modifier outside the part", MODIFIER, walls_of(3), Vec3d(16., -3., -1.), Vec3d(17., -1., 3.) },
+        { "modifier with the part's walls on the taper", MODIFIER, walls_of(2), Vec3d(10., 9., -1.), Vec3d(11., 11., 3.) },
     };
     const size_t   idx     = GENERATE(range(0, 8));
     REQUIRE(variants.size() == 8);
@@ -3580,17 +3581,183 @@ TEST_CASE("Volumes cut from the walls within reach of a taper are reported", "[P
     Model model;
     // The taper reaches x = 15 - 8.2 = 6.8.
     slice_parts_with_modifiers(print, model, wall_taper_config("arachne"), wall_parts({ -1 }), { modifier_box(15., 25., taper_to(4)) }, [&variant](ModelObject &object) {
-        object.volumes.back()->name = "taper";
-        object.name                 = "plate";
         object.add_volume(box_mesh(variant.min, variant.max), variant.type, false)->config.apply(variant.config);
     });
+    CHECK(perimeter_warnings(print).empty());
+}
+
+namespace {
+
+// The walls of the layer across the segment from a to b, in mm from the part's corner. Pieces less than 0.1 mm apart are one.
+size_t walls_across(const Layer &layer, const Vec2d &a, const Vec2d &b)
+{
+    const BoundingBox part = get_extents(layer.lslices);
+    const Vec2d       dir  = (b - a).normalized(), n(- dir.y() * 0.01, dir.x() * 0.01);
+    Polygon           strip;
+    for (const Vec2d &p : { Vec2d(a - n), Vec2d(b - n), Vec2d(b + n), Vec2d(a + n) })
+        strip.points.emplace_back(part.min + Point(scaled<coord_t>(p.x()), scaled<coord_t>(p.y())));
+    if (strip.is_clockwise())
+        strip.reverse();
+    const Vec2d         origin = unscaled(part.min) + a;
+    std::vector<double> at;
+    for (const LayerRegion *region : layer.regions())
+        for (const Polyline &piece : intersection_pl(region->perimeters.as_polylines(), strip))
+            at.emplace_back((unscaled(piece.first_point()) - origin).dot(dir));
+    std::sort(at.begin(), at.end());
+    size_t count = 0;
+    for (size_t i = 0; i < at.size(); ++ i)
+        count += i == 0 || at[i] - at[i - 1] > 0.1;
+    return count;
+}
+
+// The part of slice_parts_with_modifiers() with a modifier over x = from..25 tapering its 2 walls to 4 over 8.2 mm, and a
+// volume of the type, mesh and config added after it.
+const Layer *slice_taper_with(Print &print, Model &model, double from, ModelVolumeType type, const TriangleMesh &mesh,
+                              const DynamicPrintConfig &volume_config = {}, const std::function<void(ModelObject&)> &edit = {},
+                              const DynamicPrintConfig &config = wall_taper_config("arachne"))
+{
+    slice_parts_with_modifiers(print, model, config, wall_parts({ -1 }), { modifier_box(from, 25., taper_to(4)) },
+                               [&](ModelObject &object) {
+                                   object.volumes.back()->name = "taper";
+                                   object.name                 = "plate";
+                                   object.add_volume(TriangleMesh(mesh), type, false)->config.apply(volume_config);
+                                   if (edit)
+                                       edit(object);
+                               });
+    return layer_at(print, taper_layer_z);
+}
+
+} // namespace
+
+// The hole is 3 mm wide; its side at x = 11 is in the zone from x = 5 on, and 2 mm off the zone from x = 13 on, a quarter of
+// the way down the taper, where the 4 walls have ended one.
+TEST_CASE("The walls around a hole cut by a negative volume follow the taper", "[Perimeters][WallTaper]")
+{
+    const double from = GENERATE(5., 13.);
+    const bool   flush = GENERATE(false, true);
+    CAPTURE(from, flush);
+    Print print;
+    Model model;
+    // Flush, the hole's ends are the part's top and bottom faces.
+    const Layer *layer = slice_taper_with(print, model, from, ModelVolumeType::NEGATIVE_VOLUME, box_mesh(Vec3d(8., 8., flush ? 0. : -1.), Vec3d(11., 12., flush ? 2. : 3.)));
+    REQUIRE(layer != nullptr);
+    CHECK(walls_across(*layer, Vec2d(11., 10.), Vec2d(15., 10.)) == (from < 8. ? 4 : 3));
+    CHECK(perimeter_warnings(print).empty());
+}
+
+// The modifier at x = 7..13 cuts the part in two. The walls of the part along its face x = 13 go on tapering, and past it there
+// is no taper.
+TEST_CASE("A modifier with walls of its own on the taper keeps its wall count and the part's walls around it follow the taper", "[Perimeters][WallTaper]")
+{
+    const int loops = GENERATE(3, 5);
+    CAPTURE(loops);
+    Print print;
+    Model model;
+    const Layer *layer = slice_taper_with(print, model, 15., ModelVolumeType::PARAMETER_MODIFIER, box_mesh(Vec3d(7., -5., -1.), Vec3d(13., 25., 3.)), walls_of(loops));
+    REQUIRE(layer != nullptr);
+    for (double x : { 9.6, 10., 10.4 })
+        CHECK(walls_across_side(*layer, x) == size_t(loops));
+    // 2 mm along the top face and 1 mm down from the zone.
+    CHECK(walls_across(*layer, Vec2d(13., 10.), Vec2d(17., 10.)) == 3);
+    CHECK(walls_across_side(*layer, 4.) == 2);
+    CHECK(perimeter_warnings(print).empty());
+}
+
+TEST_CASE("The part's walls around a modifier with walls of its own in a zone have the zone's wall count", "[Perimeters][WallTaper]")
+{
+    const bool flush = GENERATE(false, true);
+    CAPTURE(flush);
+    Print print;
+    Model model;
+    const Layer *layer = slice_taper_with(print, model, 5., ModelVolumeType::PARAMETER_MODIFIER, box_mesh(Vec3d(8., 8., flush ? 0. : -1.), Vec3d(11., 12., flush ? 2. : 3.)), walls_of(3));
+    REQUIRE(layer != nullptr);
+    CHECK(walls_across(*layer, Vec2d(11., 10.), Vec2d(14.5, 10.)) == 4);
+    CHECK(perimeter_warnings(print).empty());
+}
+
+// The hole of the test above in the zone, its ends flush with the part's faces, on an object turned about Z and mirrored.
+// Turned by 30 degrees the faces are no longer flush in single precision.
+TEST_CASE("The walls around a hole in a zone follow the taper on a turned or mirrored object", "[Perimeters][WallTaper]")
+{
+    struct Variant { double degrees; bool mirror; };
+    const Variant variant = GENERATE(Variant{ 0., true }, Variant{ 90., false }, Variant{ 30., false }, Variant{ 30., true });
+    CAPTURE(variant.degrees, variant.mirror);
+    const double angle = Geometry::deg2rad(variant.degrees);
+    Print print;
+    Model model;
+    const Layer *layer = slice_taper_with(print, model, 5., ModelVolumeType::NEGATIVE_VOLUME, box_mesh(Vec3d(8., 8., 0.), Vec3d(11., 12., 2.)), {},
+                                          [&](ModelObject &object) {
+                                              object.instances.front()->set_rotation(Vec3d(0., 0., angle));
+                                              if (variant.mirror)
+                                                  object.instances.front()->set_mirror(Vec3d(-1., 1., 1.));
+                                          });
+    REQUIRE(layer != nullptr);
+    // A point of the part as walls_across() takes it: mirrored first, then turned, from the corner of the turned part's box.
+    auto turned = [&](const Vec2d &p) {
+        auto map = [&](Vec2d q) {
+            if (variant.mirror)
+                q.x() = - q.x();
+            return Vec2d(Eigen::Rotation2Dd(angle) * q);
+        };
+        Vec2d min = Vec2d::Constant(std::numeric_limits<double>::max());
+        for (const Vec2d &corner : { Vec2d(0., 0.), Vec2d(20., 0.), Vec2d(0., 20.), Vec2d(20., 20.) })
+            min = min.cwiseMin(map(corner));
+        return Vec2d(map(p) - min);
+    };
+    CHECK(walls_across(*layer, turned(Vec2d(11., 10.)), turned(Vec2d(15., 10.))) == 4);
+    CHECK(perimeter_warnings(print).empty());
+}
+
+// The part painted with a second filament on its front side, and a hole in the zone.
+TEST_CASE("The walls around a hole in a zone of a part painted with another filament follow the taper", "[Perimeters][WallTaper]")
+{
+    Print print;
+    Model model;
+    const Layer *layer = slice_taper_with(print, model, 5., ModelVolumeType::NEGATIVE_VOLUME, box_mesh(Vec3d(8., 8., -1.), Vec3d(11., 12., 3.)), {},
+                                          [](ModelObject &object) {
+                                              ModelVolume &part = *object.volumes.front();
+                                              paint_front_side(part.mmu_segmentation_facets, part, EnforcerBlockerType::Extruder2);
+                                          }, multifilament_wall_config(2));
+    REQUIRE(layer != nullptr);
+    CHECK(walls_across(*layer, Vec2d(11., 10.), Vec2d(15., 10.)) == 4);
+    // On the side that is not painted.
+    CHECK(walls_across(*layer, Vec2d(17.5, 20.), Vec2d(17.5, 16.)) == 4);
+    CHECK(perimeter_warnings(print).empty());
+}
+
+// A painted modifier has no mesh of its own to subtract, so the taper is measured on the part, with the warning.
+TEST_CASE("A painted modifier with walls of its own on a taper keeps its walls and is reported", "[Perimeters][WallTaper]")
+{
+    Print print;
+    Model model;
+    const Layer *layer = slice_taper_with(print, model, 15., ModelVolumeType::NEGATIVE_VOLUME, box_mesh(Vec3d(30., 30., -1.), Vec3d(31., 31., 3.)), {},
+                                          [](ModelObject &object) {
+                                              ModelVolume *painted = object.add_painted_modifier(*object.volumes.front());
+                                              painted->painted_modifier_depth = 1.f;
+                                              painted->config.apply(walls_of(5));
+                                              paint_front_side(painted->painted_modifier_facets, *painted, EnforcerBlockerType::ENFORCER);
+                                          });
+    REQUIRE(layer != nullptr);
+    // On the back side, away from the painted one.
+    CHECK(walls_across(*layer, Vec2d(17.5, 20.), Vec2d(17.5, 16.)) == 4);
+    CHECK(walls_across(*layer, Vec2d(5., 20.), Vec2d(5., 16.)) == 2);
+    CHECK_THAT(perimeter_warnings(print), Catch::Matchers::ContainsSubstring("around other modifiers with their own walls"));
+}
+
+// Two triangles, which no repair makes a solid of: slicing cuts nothing with them, and the solid cannot be built.
+TEST_CASE("A volume that bounds no solid within reach of a taper is reported and leaves the taper on the part", "[Perimeters][WallTaper]")
+{
+    indexed_triangle_set sheets;
+    sheets.vertices = { Vec3f(10.f, 9.f, -1.f), Vec3f(11.f, 9.f, -1.f), Vec3f(10.f, 11.f, -1.f), Vec3f(10.f, 9.f, 3.f), Vec3f(11.f, 9.f, 3.f), Vec3f(10.f, 11.f, 3.f) };
+    sheets.indices  = { stl_triangle_vertex_indices(0, 1, 2), stl_triangle_vertex_indices(3, 4, 5) };
+    Print print;
+    Model model;
+    const Layer *layer = slice_taper_with(print, model, 15., ModelVolumeType::NEGATIVE_VOLUME, TriangleMesh(sheets));
+    REQUIRE(layer != nullptr);
+    CHECK(walls_across_side(*layer, 17.5) == 4);
     const std::string warnings = perimeter_warnings(print);
-    if (variant.warning.empty())
-        CHECK(warnings.empty());
-    else {
-        CHECK_THAT(warnings, Catch::Matchers::ContainsSubstring("modifier taper of object plate"));
-        CHECK_THAT(warnings, Catch::Matchers::ContainsSubstring(variant.warning));
-    }
+    CHECK_THAT(warnings, Catch::Matchers::ContainsSubstring("modifier taper of object plate"));
+    CHECK_THAT(warnings, Catch::Matchers::ContainsSubstring("around negative volumes"));
 }
 
 // A modifier merged into the part's walls with an option that adds walls, which neither the part nor the tapered modifier has.

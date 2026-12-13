@@ -35,7 +35,8 @@
 //
 // Each zone has a top and a bottom profile, which taper independently: one distance solve serves both. Each carries its
 // own (n0, T0), because one modifier can overlap several parts with different shells, and its piece on each part
-// tapers to that part's shell: the caller passes one zone per piece, on that part's mesh.
+// tapers to that part's shell: the caller passes one zone per piece, on that part's mesh, or on the solid of the shell it
+// tapers where volumes are cut from it.
 //
 // Where zones and tapers overlap, the thicker shell wins. A zone decides at a point within it or its taper. A layer is in
 // the shell if any deciding zone that thickens puts it there; where only zones that thin decide, if all of them put it
@@ -48,6 +49,7 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -65,6 +67,7 @@ class PrintObject;
 struct LayerShellLevels;
 struct ShellCounts;
 struct ShellLevels;
+struct WallTaperCut;
 
 enum class ShellSide { Top, Bottom };
 
@@ -130,6 +133,8 @@ struct ShellTaperZone
     size_t               part { 0 };
     ShellTaperProfile     top;
     ShellTaperProfile     bottom;
+    // Index of the part's own mesh if `part` is a solid cut from it, else -1. See SurfaceZoneDistance::build().
+    int                  original { -1 };
 
     const ShellTaperProfile &profile(ShellSide side) const { return side == ShellSide::Top ? top : bottom; }
 };
@@ -227,7 +232,9 @@ std::vector<ShellCounts> shell_projection_counts(const ShellDepthField &field, c
 
 // The shell depth field of the object, fed by every modifier region with a tapered top or bottom shell. nullptr if there is
 // none, or none changes a shell on the surface of a part. The tapers are the same in every height range, see
-// decide_shell_tapers() in PrintApply.cpp.
-std::shared_ptr<const ShellDepthField> build_shell_depth_field(const PrintObject &object);
+// decide_shell_tapers() in PrintApply.cpp. A zone's distance is measured on the solid of the shell it tapers: the part less the
+// volumes that take from that shell, see cut_solid() in WallBand.hpp. Where that solid cannot be built it is measured on the
+// part's own mesh, and the volumes within reach of the taper are added to `cuts` if given.
+std::shared_ptr<const ShellDepthField> build_shell_depth_field(const PrintObject &object, std::set<WallTaperCut> *cuts = nullptr);
 
 } // namespace Slic3r

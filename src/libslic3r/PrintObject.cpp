@@ -798,11 +798,23 @@ void PrintObject::prepare_infill()
     // projections below clip with. Without a field the levels are empty and both run the stock code.
     std::vector<LayerShellLevels> shell_levels;
     std::vector<ShellCounts>      shell_counts;
-    if (shell_taper_active(m_print->config()))
-        if (const std::shared_ptr<const ShellDepthField> field = build_shell_depth_field(*this); field) {
+    if (shell_taper_active(m_print->config())) {
+        std::set<WallTaperCut> cuts;
+        if (const std::shared_ptr<const ShellDepthField> field = build_shell_depth_field(*this, &cuts); field) {
             shell_levels = make_shell_levels(*field, *this);
             shell_counts = shell_projection_counts(*field, *this);
         }
+        for (const WallTaperCut &cut : cuts)
+            this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, cut.negative ?
+                // TRN: %1% is the name of a modifier, %2% the name of an object. A tapered shell is the value "Tapered shell" of the
+                // settings "Top shell transition" and "Bottom shell transition". A negative volume is a volume type that is cut from the object.
+                Slic3r::format(_u8L("The tapered shell of modifier %1% of object %2% does not take the negative volumes near it into account. "
+                                    "Around them the shell may be deeper or shallower than set."), cut.modifier->name, this->model_object()->name) :
+                // TRN: %1% is the name of a modifier, %2% the name of an object. A tapered shell is the value "Tapered shell" of the
+                // settings "Top shell transition" and "Bottom shell transition".
+                Slic3r::format(_u8L("The tapered shell of modifier %1% of object %2% does not take other volumes with their own shell near it into account. "
+                                    "Around them the shell may be deeper or shallower than set."), cut.modifier->name, this->model_object()->name));
+    }
     m_print->throw_if_canceled();
 
     // Add solid fills to ensure the shell vertical thickness.

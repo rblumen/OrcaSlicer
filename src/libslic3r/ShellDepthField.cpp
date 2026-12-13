@@ -1,6 +1,7 @@
 #include "ShellDepthField.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -8,6 +9,7 @@
 #include <memory>
 #include <iterator>
 #include <optional>
+#include <set>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -30,6 +32,7 @@
 #include "PrintConfig.hpp"
 #include "Surface.hpp"
 #include "SurfaceZoneDistance.hpp"
+#include "TriangleMesh.hpp"
 #include "WallBand.hpp"
 #include "WallThicknessField.hpp"
 #include "libslic3r.h"
@@ -126,7 +129,7 @@ std::shared_ptr<const ShellDepthField> ShellDepthField::build(const std::vector<
             distance_params.inside_limit  = 0.;
             distance_params.outside_limit = std::max(in.top.active() ? in.top.taper_length() : 0., in.bottom.active() ? in.bottom.taper_length() : 0.) +
                 outside_margin;
-            zone.distance = SurfaceZoneDistance::build(parts[in.part], in.mesh, distance_params);
+            zone.distance = SurfaceZoneDistance::build(parts[in.part], in.mesh, distance_params, in.original < 0 ? nullptr : &parts[in.original]);
         }
     });
     if (std::none_of(field->m_zones.begin(), field->m_zones.end(), [](const ZoneField &zone) { return zone.active(); }))
@@ -423,6 +426,55 @@ std::vector<WallTaperRegion> shell_taper_regions(const PrintObject &object, cons
     return out;
 }
 
+// Where a modifier's region lies: the height range and the index of the region it modifies there.
+struct ShellTaperParent
+{
+    const PrintObjectRegions::LayerRangeRegions *range { nullptr };
+    int                                          parent { -1 };
+};
+
+// The regions of the part across whose outlines there is no step of the shell for a taper applying to `regions` to end at: those
+// regions, the others with a tapered shell on that side, which grades the shell across their modifier's outline, and the
+// regions of modifiers that leave the shell of such a region as it is.
+std::vector<WallTaperRegion> shell_solid_regions(const PrintObject &object, const ModelVolume *part, bool top, std::vector<WallTaperRegion> regions)
+{
+    auto same_shell = [top](const PrintRegionConfig &lhs, const PrintRegionConfig &rhs) {
+        return top ? lhs.top_shell_layers.value == rhs.top_shell_layers.value && lhs.top_shell_thickness.value == rhs.top_shell_thickness.value :
+                     lhs.bottom_shell_layers.value == rhs.bottom_shell_layers.value && lhs.bottom_shell_thickness.value == rhs.bottom_shell_thickness.value;
+    };
+    for (const PrintObjectRegions::LayerRangeRegions &range : object.shared_regions()->layer_ranges) {
+        auto shares = [&regions, &range](const PrintRegion &region) {
+            return std::any_of(regions.begin(), regions.end(), [&](const WallTaperRegion &r) {
+                return r.region == region.print_object_region_id() && r.z_min == range.layer_height_range.first; });
+        };
+        // A region comes after the one it modifies.
+        for (size_t i = 0; i < range.volume_regions.size(); ++ i) {
+            const PrintObjectRegions::VolumeRegion &volume = range.volume_regions[i];
+            if (volume.region == nullptr || volume.parent < 0 || range.volume_regions[range.part_of(int(i))].model_volume != part || shares(*volume.region))
+                continue;
+            const PrintRegion &parent = *range.volume_regions[volume.parent].region;
+            if ((top ? volume.region->has_top_shell_taper() : volume.region->has_bottom_shell_taper()) ||
+                (shares(parent) && same_shell(volume.region->config(), parent.config())))
+                regions.push_back({ volume.region->print_object_region_id(), range.layer_height_range.first, range.layer_height_range.second });
+        }
+    }
+    return regions;
+}
+
+// The volume whose shell the modifier tapers back to: the outermost one around it up to which all have one of the regions.
+const ModelVolume *shell_host(const ShellTaperParent &at, const std::vector<WallTaperRegion> &regions)
+{
+    const std::vector<PrintObjectRegions::VolumeRegion> &volumes = at.range->volume_regions;
+    auto shares = [&](int i) {
+        return std::any_of(regions.begin(), regions.end(), [&](const WallTaperRegion &r) {
+            return r.region == volumes[i].region->print_object_region_id() && r.z_min == at.range->layer_height_range.first; });
+    };
+    int host = at.parent;
+    while (volumes[host].parent >= 0 && shares(volumes[host].parent))
+        host = volumes[host].parent;
+    return volumes[host].model_volume;
+}
+
 bool applies_to(const std::vector<WallTaperRegion> &regions, int region, double z)
 {
     return std::any_of(regions.begin(), regions.end(), [region, z](const WallTaperRegion &r) { return r.region == region && z >= r.z_min && z <= r.z_max; });
@@ -557,7 +609,7 @@ std::vector<ShellCounts> shell_projection_counts(const ShellDepthField &field, c
     return out;
 }
 
-std::shared_ptr<const ShellDepthField> build_shell_depth_field(const PrintObject &object)
+std::shared_ptr<const ShellDepthField> build_shell_depth_field(const PrintObject &object, std::set<WallTaperCut> *cuts)
 {
     const double layer_height = object.config().layer_height.value;
 
@@ -566,7 +618,8 @@ std::shared_ptr<const ShellDepthField> build_shell_depth_field(const PrintObject
     // to the regions with its shell, see shell_taper_regions().
     using ModifierOnPart = std::tuple<const ModelVolume*, const ModelVolume*, int, double, int, double>;
     std::map<ModifierOnPart, ShellTaperZone> candidates;
-    const PrintRegion                       *first_part_region = nullptr;
+    std::map<ModifierOnPart, ShellTaperParent> parents;
+    const PrintRegion                         *first_part_region = nullptr;
     for (const PrintObjectRegions::LayerRangeRegions &range : object.shared_regions()->layer_ranges)
         for (size_t i = 0; i < range.volume_regions.size(); ++ i) {
             const PrintObjectRegions::VolumeRegion &modifier = range.volume_regions[i];
@@ -586,8 +639,10 @@ std::shared_ptr<const ShellDepthField> build_shell_depth_field(const PrintObject
                 zone.bottom = { key.bottom_base_layers, key.bottom_base_thickness, config.bottom_shell_layers.value,
                                 config.bottom_shell_layers.value > 0 ? config.bottom_shell_thickness.value : 0.,
                                 shell_taper_ratio(*modifier.model_volume, config, false), layer_height };
-            candidates[{ modifier.model_volume, part.model_volume, key.top_base_layers, key.top_base_thickness, key.bottom_base_layers,
-                         key.bottom_base_thickness }] = std::move(zone);
+            const ModifierOnPart id { modifier.model_volume, part.model_volume, key.top_base_layers, key.top_base_thickness, key.bottom_base_layers,
+                                      key.bottom_base_thickness };
+            candidates[id] = std::move(zone);
+            parents[id]    = { &range, modifier.parent };
         }
     for (auto &[volumes, zone] : candidates)
         for (ShellTaperProfile *profile : { &zone.top, &zone.bottom })
@@ -598,6 +653,8 @@ std::shared_ptr<const ShellDepthField> build_shell_depth_field(const PrintObject
     std::vector<const ModelVolume*>   parts;
     std::vector<indexed_triangle_set> part_meshes;
     std::vector<ShellTaperZone>       zones;
+    // By zone, its modifier and the region that modifies.
+    std::vector<std::pair<const ModelVolume*, ShellTaperParent>> zone_modifiers;
     for (auto &[volumes, zone] : candidates) {
         if (! zone.top.active() && ! zone.bottom.active())
             continue;
@@ -610,6 +667,7 @@ std::shared_ptr<const ShellDepthField> build_shell_depth_field(const PrintObject
         }
         zone.mesh = sliced_volume_mesh(object, *std::get<0>(volumes));
         zones.emplace_back(std::move(zone));
+        zone_modifiers.emplace_back(std::get<0>(volumes), parents[volumes]);
     }
     if (zones.empty())
         return nullptr;
@@ -630,7 +688,78 @@ std::shared_ptr<const ShellDepthField> build_shell_depth_field(const PrintObject
     params.coarse_edge       = spacing;
     params.edge_growth       = 0.1;
     params.surface_tolerance = object_max_layer_height(object) + wall_band;
-    return ShellDepthField::build(part_meshes, zones, params, 1.);
+    const double outside_margin = 1.;
+
+    // The distance of a zone is measured on the solid of the shell it tapers, one per part, host and regions sharing that shell,
+    // see cut_solid(). The host's outline is no surface of the shell, so unlike for walls the part is not clipped to it.
+    struct ShellSolid
+    {
+        size_t                          part;
+        const ModelVolume              *host;
+        std::vector<WallTaperRegion>    regions;
+        // How far the zones on the solid reach: what is cut beyond does not matter.
+        BoundingBoxf3                   reach;
+        std::vector<const ModelVolume*> modifiers;
+        // Index into part_meshes of the mesh the distance is measured on.
+        size_t                          mesh;
+    };
+    std::vector<ShellSolid> solids;
+    // By zone and side, the index of its solid, none for an inactive profile.
+    std::vector<std::array<std::optional<size_t>, 2>> zone_solids(zones.size());
+    for (size_t i = 0; i < zones.size(); ++ i)
+        for (const ShellSide side : { ShellSide::Top, ShellSide::Bottom }) {
+            const ShellTaperProfile &profile = zones[i].profile(side);
+            if (! profile.active())
+                continue;
+            const ModelVolume           *modifier = zone_modifiers[i].first;
+            std::vector<WallTaperRegion> regions  = shell_solid_regions(object, parts[zones[i].part], side == ShellSide::Top, profile.regions);
+            const ModelVolume           *host     = shell_host(zone_modifiers[i].second, regions);
+            auto it = std::find_if(solids.begin(), solids.end(), [&](const ShellSolid &solid) {
+                return solid.part == zones[i].part && solid.host == host && same_regions(solid.regions, regions); });
+            if (it == solids.end())
+                it = solids.insert(solids.end(), ShellSolid{ zones[i].part, host, std::move(regions), {}, {}, zones[i].part });
+            BoundingBoxf3 box = bounding_box(zones[i].mesh);
+            box.offset(profile.taper_length() + outside_margin + 2. * params.surface_tolerance);
+            it->reach.merge(box);
+            if (std::find(it->modifiers.begin(), it->modifiers.end(), modifier) == it->modifiers.end())
+                it->modifiers.emplace_back(modifier);
+            zone_solids[i][side == ShellSide::Top ? 0 : 1] = size_t(it - solids.begin());
+        }
+    std::set<WallTaperCut> uncut;
+    for (ShellSolid &solid : solids) {
+        CutSolid cut = cut_solid(object, *parts[solid.part], *solid.host, solid.regions, part_meshes[solid.part], solid.reach, false);
+        if (cut.failed)
+            for (const ModelVolume *modifier : solid.modifiers)
+                for (const ModelVolume *volume : cut.cuts)
+                    uncut.insert({ modifier, volume->is_negative_volume() });
+        if (cut.solid) {
+            solid.mesh = part_meshes.size();
+            part_meshes.emplace_back(std::move(*cut.solid));
+        }
+    }
+    // A zone whose top and bottom shells are measured on different solids is split in two, one per side.
+    std::vector<ShellTaperZone> measured;
+    for (size_t i = 0; i < zones.size(); ++ i) {
+        const std::array<std::optional<size_t>, 2> &by_side = zone_solids[i];
+        const size_t top    = by_side[0] ? solids[*by_side[0]].mesh : zones[i].part;
+        const size_t bottom = by_side[1] ? solids[*by_side[1]].mesh : zones[i].part;
+        auto measure_on = [part = zones[i].part](ShellTaperZone &zone, size_t mesh) {
+            zone.original = mesh == part ? -1 : int(part);
+            zone.part     = mesh;
+        };
+        if (by_side[0] && by_side[1] && top != bottom) {
+            ShellTaperZone &bottom_zone = measured.emplace_back(zones[i]);
+            bottom_zone.top = {};
+            measure_on(bottom_zone, bottom);
+            zones[i].bottom = {};
+        }
+        measure_on(zones[i], by_side[0] ? top : bottom);
+        measured.emplace_back(std::move(zones[i]));
+    }
+    std::shared_ptr<const ShellDepthField> field = ShellDepthField::build(part_meshes, measured, params, outside_margin);
+    if (field && cuts != nullptr)
+        cuts->insert(uncut.begin(), uncut.end());
+    return field;
 }
 
 } // namespace Slic3r

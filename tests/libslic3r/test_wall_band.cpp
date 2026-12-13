@@ -4,11 +4,15 @@
 
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/catch_message.hpp>
+#include <catch2/generators/catch_generators_range.hpp>
+#include <Eigen/Geometry>
+#include <admesh/stl.h>
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Polygon.hpp"
+#include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/WallBand.hpp"
 #include "libslic3r/libslic3r.h"
 
@@ -513,4 +517,105 @@ TEST_CASE("A narrow rib keeps its walls off a contour without walls", "[WallBand
     CHECK(strictly_inside(band->band, Vec2d(5., 0.2)));
     CHECK(strictly_inside(band->inner, Vec2d(21., 0.2)));
     CHECK(strictly_inside(band->inner, Vec2d(39., 0.2)));
+}
+
+namespace {
+
+indexed_triangle_set box_between(const Vec3f &min, const Vec3f &max)
+{
+    indexed_triangle_set its = its_make_cube(max.x() - min.x(), max.y() - min.y(), max.z() - min.z());
+    for (stl_vertex &v : its.vertices)
+        v += min;
+    return its;
+}
+
+indexed_triangle_set merged(indexed_triangle_set a, const indexed_triangle_set &b)
+{
+    its_merge(a, b);
+    return a;
+}
+
+// The 20 x 20 x 2 plate the cuts below are made from.
+indexed_triangle_set plate() { return box_between(Vec3f(0.f, 0.f, 0.f), Vec3f(20.f, 20.f, 2.f)); }
+
+// A cut through the plate, 3 x 6 of it, so that 800 - 36 cubic mm of the plate are left.
+indexed_triangle_set notch() { return box_between(Vec3f(10.f, -5.f, -1.f), Vec3f(13.f, 6.f, 3.f)); }
+constexpr double NOTCHED_VOLUME = 800. - 36.;
+
+// The volumes are grown by 5 micrometres, which takes a little more than their share of the part: 5e-3 times the area of
+// their faces within it, under 100 square mm here.
+constexpr double SOLID_VOLUME_TOLERANCE = 0.5;
+
+} // namespace
+
+TEST_CASE("The solid of a wall group is the part clipped to the volumes it lies within, less the cuts and what they keep", "[WallBand]")
+{
+    // Clipped to x < 15, and the notch less what lies within y > 3 of it, 3 x 3 x 2 cut.
+    const std::optional<indexed_triangle_set> solid = group_solid(plate(), { box_between(Vec3f(-5.f, -5.f, -1.f), Vec3f(15.f, 25.f, 3.f)) },
+                                                                  { { notch(), { box_between(Vec3f(5.f, 3.f, -2.f), Vec3f(15.f, 10.f, 4.f)) } } });
+    REQUIRE(solid.has_value());
+    CHECK(its_num_open_edges(*solid) == 0);
+    CHECK_THAT(its_volume(*solid), WithinAbs(15. * 20. * 2. - 3. * 3. * 2., SOLID_VOLUME_TOLERANCE));
+}
+
+TEST_CASE("Cuts with faces flush with the part's cut through them", "[WallBand]")
+{
+    // The ends of the hole are the plate's top and bottom faces, turned a little so that in single precision they are not quite.
+    const double angle  = GENERATE(0., 0.3, 1.1);
+    CAPTURE(angle);
+    const Transform3d turn(Eigen::AngleAxisd(angle, Vec3d(0.3, 0.5, 0.8).normalized()));
+    indexed_triangle_set part = plate(), hole = box_between(Vec3f(7.f, 5.f, 0.f), Vec3f(13.f, 15.f, 2.f));
+    its_transform(part, turn);
+    its_transform(hole, turn);
+    const std::optional<indexed_triangle_set> solid = group_solid(part, {}, { { hole, {} } });
+    REQUIRE(solid.has_value());
+    CHECK_THAT(its_volume(*solid), WithinAbs(800. - 6. * 10. * 2., SOLID_VOLUME_TOLERANCE));
+    // One shell with a hole through it, no skin across the hole's ends.
+    CHECK(its_split(*solid).size() == 1);
+    CHECK(its_num_open_edges(*solid) == 0);
+}
+
+TEST_CASE("Meshes that do not bound a volume as they are are repaired before they are cut", "[WallBand]")
+{
+    indexed_triangle_set open = plate(), flipped = plate(), inverted = plate(), soup;
+    open.indices.pop_back();
+    std::swap(flipped.indices.front()[0], flipped.indices.front()[1]);
+    its_flip_triangles(inverted);
+    for (const stl_triangle_vertex_indices &face : plate().indices) {
+        const int first = int(soup.vertices.size());
+        for (int i = 0; i < 3; ++ i)
+            soup.vertices.emplace_back(plate().vertices[face[i]]);
+        soup.indices.emplace_back(first, first + 1, first + 2);
+    }
+    indexed_triangle_set open_notch = notch();
+    open_notch.indices.pop_back();
+    struct Case { const char *name; indexed_triangle_set part; indexed_triangle_set cut; double volume; };
+    const std::vector<Case> cases {
+        { "open part", open, notch(), NOTCHED_VOLUME },
+        { "part with a flipped face", flipped, notch(), NOTCHED_VOLUME },
+        { "part inside out", inverted, notch(), NOTCHED_VOLUME },
+        { "part of unwelded triangles", soup, notch(), NOTCHED_VOLUME },
+        // 10 x 10 x 4 above the plate, 5 x 10 x 1 of it inside it.
+        { "part of crossing shells", merged(plate(), box_between(Vec3f(15.f, 5.f, 1.f), Vec3f(25.f, 15.f, 5.f))), notch(), NOTCHED_VOLUME + 400. - 50. },
+        { "part of shells sharing a face", merged(plate(), box_between(Vec3f(20.f, 0.f, 0.f), Vec3f(30.f, 20.f, 2.f))), notch(), NOTCHED_VOLUME + 400. },
+        // Another 1 x 6 x 2 and 2 x 3 x 2 cut.
+        { "cut of crossing shells", plate(), merged(notch(), box_between(Vec3f(9.f, 3.f, -2.f), Vec3f(12.f, 9.f, 4.f))), NOTCHED_VOLUME - 12. - 12. },
+        { "open cut", plate(), open_notch, NOTCHED_VOLUME },
+    };
+    const size_t idx = GENERATE(range(0, 8));
+    REQUIRE(cases.size() == 8);
+    const Case &c = cases[idx];
+    CAPTURE(c.name);
+    const std::optional<indexed_triangle_set> solid = group_solid(c.part, {}, { { c.cut, {} } });
+    REQUIRE(solid.has_value());
+    CHECK_THAT(its_volume(*solid), WithinAbs(c.volume, SOLID_VOLUME_TOLERANCE));
+}
+
+TEST_CASE("A cut whose mesh bounds no volume leaves no solid", "[WallBand]")
+{
+    // Two triangles, which no repair closes.
+    indexed_triangle_set sheets;
+    sheets.vertices = { Vec3f(10.f, 9.f, -1.f), Vec3f(11.f, 9.f, -1.f), Vec3f(10.f, 11.f, -1.f), Vec3f(10.f, 9.f, 3.f), Vec3f(11.f, 9.f, 3.f), Vec3f(10.f, 11.f, 3.f) };
+    sheets.indices  = { stl_triangle_vertex_indices(0, 1, 2), stl_triangle_vertex_indices(3, 4, 5) };
+    CHECK_FALSE(group_solid(plate(), {}, { { sheets, {} } }).has_value());
 }
