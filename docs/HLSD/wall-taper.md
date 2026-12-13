@@ -92,7 +92,8 @@ them off the volume regions as slicing assigns the slices
 it, and a modifier takes what lies inside it from the regions it has a region
 over. Only volumes whose boxes reach the part and the zones' reach are taken, so
 with nothing within reach the solid is the part's own mesh and the taper is
-exactly that of the part.
+exactly that of the part. The [shell taper](shell-taper.md) measures on the
+solid of the shell it tapers the same way (`cut_solid()`).
 
 The solid is built with CGAL's corefinement booleans. A mesh that does not bound a
 volume as it is, such as an open mesh, one with flipped faces or unwelded

@@ -457,9 +457,42 @@ std::optional<indexed_triangle_set> group_solid(const indexed_triangle_set &part
             throw Slic3r::RuntimeError("the result does not bound a volume");
         return out;
     } catch (const std::exception &ex) {
-        BOOST_LOG_TRIVIAL(warning) << "Tapered wall: the solid a taper is measured on cannot be built: " << ex.what();
+        BOOST_LOG_TRIVIAL(warning) << "Taper: the solid a taper is measured on cannot be built: " << ex.what();
     }
     return std::nullopt;
+}
+
+CutSolid cut_solid(const PrintObject &object, const ModelVolume &part, const ModelVolume &host, const std::vector<WallTaperRegion> &regions,
+                   const indexed_triangle_set &part_mesh, const BoundingBoxf3 &reach, bool clip)
+{
+    CutSolid            out;
+    const TaperSolid    plan     = taper_solid(object, &part, &host, regions);
+    const BoundingBoxf3 part_box = bounding_box(part_mesh);
+    // Touching boxes do not count.
+    auto overlap = [](const BoundingBoxf3 &a, const BoundingBoxf3 &b) { return ((a.max.cwiseMin(b.max) - a.min.cwiseMax(b.min)).array() > EPSILON).all(); };
+    std::vector<indexed_triangle_set> within;
+    std::vector<SolidCut>             cut_meshes;
+    if (clip)
+        for (const ModelVolume *volume : plan.within)
+            within.emplace_back(sliced_volume_mesh(object, *volume));
+    for (const auto &[volume, kept] : plan.cuts) {
+        indexed_triangle_set mesh = sliced_volume_mesh(object, *volume);
+        const BoundingBoxf3  box  = bounding_box(mesh);
+        if (! overlap(box, part_box) || ! overlap(box, reach))
+            continue;
+        out.cuts.emplace_back(volume);
+        SolidCut &cut = cut_meshes.emplace_back(SolidCut{ std::move(mesh), {} });
+        for (const ModelVolume *other : kept)
+            if (indexed_triangle_set other_mesh = sliced_volume_mesh(object, *other); overlap(bounding_box(other_mesh), box))
+                cut.kept.emplace_back(std::move(other_mesh));
+    }
+    if (! plan.valid)
+        out.failed = true;
+    else if (! within.empty() || ! cut_meshes.empty()) {
+        out.solid  = group_solid(part_mesh, within, cut_meshes);
+        out.failed = ! out.solid;
+    }
+    return out;
 }
 
 std::shared_ptr<const WallThicknessField> build_wall_thickness_field(const PrintObject &object, std::set<WallTaperCut> *cuts)
@@ -525,40 +558,16 @@ std::shared_ptr<const WallThicknessField> build_wall_thickness_field(const Print
                 if (first == nullptr)
                     first = &zone;
             }
-        const TaperSolid plan = taper_solid(object, volumes.first, volumes.second, first->regions);
-        if (! plan.valid) {
+        CutSolid solid = cut_solid(object, *volumes.first, *volumes.second, first->regions, part_meshes[idx], reach, true);
+        if (solid.failed)
             cut_untapered[idx] = 1;
+        if (! solid.solid)
             continue;
-        }
-        const BoundingBoxf3 part_box = bounding_box(part_meshes[idx]);
-        // Touching boxes do not count.
-        auto overlap = [](const BoundingBoxf3 &a, const BoundingBoxf3 &b) { return ((a.max.cwiseMin(b.max) - a.min.cwiseMax(b.min)).array() > EPSILON).all(); };
-        std::vector<indexed_triangle_set> within;
-        std::vector<SolidCut>             cut_meshes;
-        for (const ModelVolume *volume : plan.within)
-            within.emplace_back(sliced_volume_mesh(object, *volume));
-        for (const auto &[volume, kept] : plan.cuts) {
-            indexed_triangle_set mesh = sliced_volume_mesh(object, *volume);
-            const BoundingBoxf3  box  = bounding_box(mesh);
-            if (! overlap(box, part_box) || ! overlap(box, reach))
-                continue;
-            SolidCut &cut = cut_meshes.emplace_back(SolidCut{ std::move(mesh), {} });
-            for (const ModelVolume *other : kept)
-                if (indexed_triangle_set other_mesh = sliced_volume_mesh(object, *other); overlap(bounding_box(other_mesh), box))
-                    cut.kept.emplace_back(std::move(other_mesh));
-        }
-        if (within.empty() && cut_meshes.empty())
-            continue;
-        std::optional<indexed_triangle_set> solid = group_solid(part_meshes[idx], within, cut_meshes);
-        if (! solid) {
-            cut_untapered[idx] = 1;
-            continue;
-        }
         // The part itself tells the pieces the cuts keep apart from a zone from shells of the part the zone does not reach.
         for (WallTaperZone &zone : zones)
             if (zone.part == idx)
                 zone.original = int(part_meshes.size());
-        part_meshes.emplace_back(std::exchange(part_meshes[idx], std::move(*solid)));
+        part_meshes.emplace_back(std::exchange(part_meshes[idx], std::move(*solid.solid)));
     }
 
     std::shared_ptr<const WallThicknessField> field = WallThicknessField::build(part_meshes, zones, params);

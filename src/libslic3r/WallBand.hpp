@@ -31,6 +31,8 @@ class PerimeterGenerator;
 class PrintObject;
 class WallThicknessField;
 class ModelVolume;
+class BoundingBoxf3;
+struct WallTaperRegion;
 
 // The shape of the band. On one layer, the band of an island is the region within the local wall
 // thickness t of the island's boundary, measured inward along the contour normals. Its inner edge is
@@ -129,8 +131,24 @@ struct SolidCut
 std::optional<indexed_triangle_set> group_solid(const indexed_triangle_set &part, const std::vector<indexed_triangle_set> &within,
                                                 const std::vector<SolidCut> &cuts);
 
-// A case of volumes that cut the walls a modifier tapers, around which the walls are not tapered because the solid the taper is
-// measured on cannot be built: negative volumes, or else modifiers with walls of their own.
+// The solid a taper of what the regions sharing the surface of `host` in `part` build, their walls or their shell, is measured on:
+// `part_mesh`, the part's mesh from sliced_volume_mesh(), clipped to the host and the modifiers it is nested in if `clip`, less
+// the volumes that take from those regions, see taper_solid() in WallBand.cpp. `regions` are those sharing it. Only the cuts
+// whose boxes reach both the part and `reach` count.
+struct CutSolid
+{
+    // The solid; none if there is nothing to clip or cut within reach, or it cannot be built.
+    std::optional<indexed_triangle_set> solid;
+    // Whether it cannot be built.
+    bool                                failed { false };
+    // The volumes within reach that take from the regions.
+    std::vector<const ModelVolume*>     cuts;
+};
+CutSolid cut_solid(const PrintObject &object, const ModelVolume &part, const ModelVolume &host, const std::vector<WallTaperRegion> &regions,
+                   const indexed_triangle_set &part_mesh, const BoundingBoxf3 &reach, bool clip);
+
+// A case of volumes that cut the walls or the shell a modifier tapers, around which the taper is not measured because the solid
+// it is measured on cannot be built: negative volumes, or else other volumes with walls or a shell of their own.
 struct WallTaperCut
 {
     const ModelVolume *modifier;

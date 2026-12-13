@@ -54,6 +54,35 @@ the shell exactly the stock one inside the zone and beyond the taper, whatever
 the layer heights. Where zones overlap the thicker shell wins, as for walls. The
 details are at the top of `ShellDepthField.hpp`.
 
+## The solid the distance is measured on
+
+As for walls, the distance is measured on the solid of what the zone tapers,
+here the shell: the part less the volumes that take from the regions sharing
+that shell (`cut_solid()` in `WallBand.cpp`, with the rules, the mesh repair and
+the booleans described in [the wall taper's](wall-taper.md#the-solid-the-distance-is-measured-on)).
+The regions sharing the shell are those the zone applies to
+(`ShellTaperProfile::regions`), so the volumes that take from it are negative
+volumes, later parts and modifiers with a shell of their own, each less what
+inside it keeps the shared shell. A modifier that only has walls of its own
+shares the shell and is not cut, nor is one with a tapered shell, which grades
+the shell across its outline (`shell_solid_regions()`). So the taper runs around a hole rather
+than straight across it, and the floor of a pocket cut by a negative volume
+inside the zone has the zone's shell. Unlike for walls, the part is
+not clipped to the modifier whose shell is tapered back to: its outline is no
+surface of the shell, and the levels are already kept to the regions with that
+shell.
+
+One distance serves both profiles of a zone. Where the top and bottom shells
+are shared by different regions, and so are measured on different solids, the
+zone is split into one per side. The solid is built separately from the wall
+taper's: the regions, and so the volumes cut, generally differ, and the shell's
+reach is longer.
+
+If the solid cannot be built, the distance is measured on the part's own mesh,
+where it runs straight across the volumes cut from it and does not reach the
+faces they make, and a warning reports such volumes within reach of the taper,
+by bounding boxes.
+
 ## Projection
 
 `ShellDepthField` holds one `SurfaceZoneDistance` per zone, with a top and a
@@ -112,7 +141,3 @@ or a height range where the part has another shell.
 - **Consistent settings.** A modifier whose shell, or its part's, differs between
   the object's height ranges keeps the step on that side, with a warning, as does
   one whose taper ratio is 0. The top and bottom fall back independently.
-- **The part's own mesh.** The distance runs straight across a hole cut by a
-  negative volume rather than around it, so behind a hole the taper may end early
-  by up to the hole's width. Top and bottom faces lie on the part's mesh, so
-  unlike walls, a hole does not hide them.

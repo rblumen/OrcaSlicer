@@ -1309,3 +1309,226 @@ TEST_CASE("Without a modifier tapering a shell the G-code is that of a slice wit
     CAPTURE(difference);
     CHECK(difference.empty());
 }
+
+namespace {
+
+// A 7 layer (1.4 mm) top shell over x = 25..35 of the strap, tapered back to its 3 layers (0.6 mm) with a taper ratio of 10:
+// over (1.4 - 0.6) * 10 = 8 mm, so the layer k layers below the top is in the shell out to 2 * (7 - k) mm from the modifier.
+ModifierBox long_top_taper_modifier(std::initializer_list<ConfigBase::SetDeserializeItem> items = {})
+{
+    ModifierBox modifier = top_taper_modifier();
+    modifier.config.set_deserialize_strict({ { "top_shell_transition_taper_ratio", 10. } });
+    modifier.config.set_deserialize_strict(items);
+    return modifier;
+}
+
+// Adds a volume of the type over x = x0..x1, y = y0..y1 through the whole height of the strap.
+void add_box(ModelObject &object, ModelVolumeType type, double x0, double x1, double y0, double y1, const DynamicPrintConfig &config = {})
+{
+    TriangleMesh mesh = make_cube(x1 - x0, y1 - y0, 6.);
+    mesh.translate(float(x0), float(y0), -1.f);
+    object.add_volume(std::move(mesh), type, false)->config.apply(config);
+}
+
+// How many layers from the top (bottom) face of the object its shell tapers put in the shell at (x, y), none where they do not
+// decide. The printed shell can be a layer deeper, where bridge_over_infill() widens its deepest layer to anchor it.
+std::optional<size_t> tapered_layers(const PrintObject &object, ShellSide side, double x, double y = 10.)
+{
+    const auto field = build_shell_depth_field(object);
+    if (field == nullptr)
+        return std::nullopt;
+    const std::vector<LayerShellLevels> levels = make_shell_levels(*field, object);
+    const ShellLevels &face = side == ShellSide::Top ? levels.back().top : levels.front().bottom;
+    const Point        p    = ShellProbe(object).at(x, y);
+    auto covers = [&p](const Polygons &polygons) {
+        const ExPolygons pieces = union_ex(polygons);
+        return std::any_of(pieces.begin(), pieces.end(), [&p](const ExPolygon &piece) { return piece.contains(p); });
+    };
+    if (! covers(face.reach))
+        return std::nullopt;
+    size_t layers = 0;
+    while (layers < face.level.size() && covers(face.level[layers]))
+        ++ layers;
+    return layers;
+}
+
+// The warnings about volumes the shell taper is not measured around.
+std::string shell_cut_warnings(const Print &print)
+{
+    const std::string warnings = step_warnings(print, posPrepareInfill);
+    return warnings.find("does not take") == std::string::npos ? std::string() : warnings;
+}
+
+} // namespace
+
+// The strap with the 8 mm taper of long_top_taper_modifier() and a volume over x = 35.5..36.5, y = 3..17 through it, on the taper.
+// At (39.5, 10) the modifier is 4.5 mm away straight across the volume, where the shell would be 7 - 4.5 / 2 = 4.75, so 5
+// layers deep. Around the volume, past its corner at (36.5, 17), it is 0.5 + 1 + sqrt(3^2 + 7^2) = 9.1 mm away, beyond the
+// taper. A negative volume, or a modifier with a top shell of its own, takes from the strap's shell, so the shell there is
+// the strap's 3 layers. A modifier with only walls of its own shares the shell, and the taper runs across it.
+TEST_CASE("The top shell behind a volume cut from it on the taper follows the taper around the volume", "[Shells][ShellTaper]")
+{
+    struct Variant { const char *name; ModelVolumeType type; DynamicPrintConfig config; bool cut; };
+    const ModelVolumeType NEGATIVE = ModelVolumeType::NEGATIVE_VOLUME, MODIFIER = ModelVolumeType::PARAMETER_MODIFIER;
+    const std::vector<Variant> variants {
+        { "negative volume", NEGATIVE, {}, true },
+        { "modifier with a top shell of its own", MODIFIER, part_config({ { "top_shell_layers", 2 } }), true },
+        { "modifier with walls and a top shell of its own", MODIFIER, part_config({ { "top_shell_layers", 2 }, { "wall_loops", 3 } }), true },
+        { "modifier with walls of its own", MODIFIER, part_config({ { "wall_loops", 3 } }), false },
+    };
+    const size_t idx = GENERATE(0u, 1u, 2u, 3u);
+    REQUIRE(variants.size() == 4);
+    const Variant &variant = variants[idx];
+    CAPTURE(variant.name);
+
+    Print print;
+    Model model;
+    const PrintObject &object = slice_meshes_with_modifiers(print, model, projection_config("ensure_all"), { make_cube(60., 20., 4.) },
+                                                            { long_top_taper_modifier() }, {}, [&variant](ModelObject &object) {
+                                                                add_box(object, variant.type, 35.5, 36.5, 3., 17., variant.config);
+                                                            });
+    REQUIRE(object.layers().size() == 20);
+    const ShellProbe probe(object);
+    CHECK(probe.top_depth(30.) == 7);
+    CHECK(tapered_layers(object, ShellSide::Top, 39.5) == (variant.cut ? std::nullopt : std::optional<size_t>(5)));
+    // Off the volume's shadow the taper runs straight: 5 mm out the shell is 7 - 5 / 2 = 4.5, so 5 layers deep.
+    CHECK(tapered_layers(object, ShellSide::Top, 40., 1.5) == std::optional<size_t>(5));
+    // As printed: the fifth layer is in the shell behind the volume only if the taper runs across it.
+    CHECK(probe.solid(15, probe.at(39.5, 10.)) == ! variant.cut);
+    CHECK(probe.top_depth(50.) == 3);
+    CHECK(shell_cut_warnings(print).empty());
+}
+
+// A bore cut by a negative volume over x = 28..32, y = 6..14, inside the modifier. Around it the shell is the modifier's, and
+// beyond the modifier the taper is that of the strap without the bore: 5 mm out, 7 - 5 / 2 = 4.5, so 5 layers deep.
+TEST_CASE("The top shell around a negative volume in the zone of a tapered top shell is the zone's", "[Shells][ShellTaper]")
+{
+    Print print;
+    Model model;
+    const PrintObject &object = slice_meshes_with_modifiers(print, model, projection_config("ensure_all"), { make_cube(60., 20., 4.) },
+                                                            { long_top_taper_modifier() }, {}, [](ModelObject &object) {
+                                                                add_box(object, ModelVolumeType::NEGATIVE_VOLUME, 28., 32., 6., 14.);
+                                                            });
+    REQUIRE(object.layers().size() == 20);
+    const ShellProbe probe(object);
+    CHECK(probe.top_depth(30., 17.) == 7);
+    CHECK(probe.top_depth(26.5) == 7);
+    CHECK(probe.top_depth(33.5) == 7);
+    CHECK(probe.top_depth(40.) == 5);
+    CHECK(probe.top_depth(20.) == 5);
+    CHECK(shell_cut_warnings(print).empty());
+}
+
+// A hole over x = 35.5..36.5, y = 3..17 on the taper, with the modifier also tapering 4 walls back to the strap's 2 with a taper
+// ratio of 10, over about 8 mm. Half way up, the hole's side facing the modifier is 0.5 mm along the top face and 2 mm down from
+// it, less than half way down the taper, so it has 3 walls. The shell behind the hole follows the shell taper around it.
+TEST_CASE("A negative volume on the taper of both a tapered wall and a tapered top shell is walled and shelled by each taper", "[Shells][ShellTaper]")
+{
+    Print print;
+    Model model;
+    const PrintObject &object = slice_meshes_with_modifiers(print, model, projection_config("ensure_all"), { make_cube(60., 20., 4.) },
+                                                            { long_top_taper_modifier({ { "wall_loops", 4 }, { "wall_thickness_transition", "taper" },
+                                                                                        { "wall_transition_taper_ratio", 10. } }) },
+                                                            {}, [](ModelObject &object) {
+                                                                add_box(object, ModelVolumeType::NEGATIVE_VOLUME, 35.5, 36.5, 3., 17.);
+                                                            });
+    REQUIRE(object.layers().size() == 20);
+    CHECK(walls_across_line(*object.get_layer(10), 33., 35.45) == 3);
+    CHECK(ShellProbe(object).top_depth(30.) == 7);
+    CHECK_FALSE(tapered_layers(object, ShellSide::Top, 39.5).has_value());
+    CHECK(tapered_layers(object, ShellSide::Top, 40., 1.5) == std::optional<size_t>(5));
+    CHECK(shell_cut_warnings(print).empty());
+    CHECK(step_warnings(print, posPerimeters).empty());
+}
+
+// The modifier tapers both shells to 7 layers over 8 mm, and a modifier over x = 35.5..36.5, y = 3..17 has a top shell of its
+// own but the strap's bottom shell. The top shell behind it is measured around it, and the bottom shell straight across it.
+TEST_CASE("A volume taking from only the top shell leaves the bottom shell's taper across it", "[Shells][ShellTaper]")
+{
+    Print print;
+    Model model;
+    const PrintObject &object = slice_meshes_with_modifiers(print, model, projection_config("ensure_all"), { make_cube(60., 20., 4.) },
+                                                            { long_top_taper_modifier({ { "bottom_shell_layers", 7 }, { "bottom_shell_transition", "taper" },
+                                                                                        { "bottom_shell_transition_taper_ratio", 10. } }) },
+                                                            {}, [](ModelObject &object) {
+                                                                add_box(object, ModelVolumeType::PARAMETER_MODIFIER, 35.5, 36.5, 3., 17.,
+                                                                        part_config({ { "top_shell_layers", 2 } }));
+                                                            });
+    REQUIRE(object.layers().size() == 20);
+    const ShellProbe probe(object);
+    CHECK(probe.top_depth(30.) == 7);
+    CHECK(probe.bottom_depth(30.) == 7);
+    CHECK_FALSE(tapered_layers(object, ShellSide::Top, 39.5).has_value());
+    // The bottom shell's 0.2 mm minimum is under its 3 layers' 0.6 mm, so it tapers over the same 8 mm as the top's.
+    CHECK(tapered_layers(object, ShellSide::Bottom, 39.5) == std::optional<size_t>(5));
+    CHECK(shell_cut_warnings(print).empty());
+}
+
+// Two triangles, which no repair makes a solid of: slicing cuts nothing with them, and the solid cannot be built. The taper is
+// measured on the strap, straight across them, with a warning.
+TEST_CASE("A volume that bounds no solid within reach of a tapered shell is reported and leaves the taper on the part", "[Shells][ShellTaper]")
+{
+    indexed_triangle_set sheets;
+    sheets.vertices = { Vec3f(35.5f, 3.f, -1.f), Vec3f(36.5f, 3.f, -1.f), Vec3f(35.5f, 17.f, -1.f),
+                        Vec3f(35.5f, 3.f, 5.f), Vec3f(36.5f, 3.f, 5.f), Vec3f(35.5f, 17.f, 5.f) };
+    sheets.indices  = { stl_triangle_vertex_indices(0, 1, 2), stl_triangle_vertex_indices(3, 4, 5) };
+    Print print;
+    Model model;
+    const PrintObject &object = slice_meshes_with_modifiers(print, model, projection_config("ensure_all"), { make_cube(60., 20., 4.) },
+                                                            { long_top_taper_modifier() }, {}, [&sheets](ModelObject &object) {
+                                                                object.volumes.back()->name = "taper";
+                                                                object.name                 = "strap";
+                                                                object.add_volume(TriangleMesh(sheets), ModelVolumeType::NEGATIVE_VOLUME, false);
+                                                            });
+    REQUIRE(object.layers().size() == 20);
+    const ShellProbe probe(object);
+    CHECK(probe.top_depth(30.) == 7);
+    CHECK(tapered_layers(object, ShellSide::Top, 39.5) == std::optional<size_t>(5));
+    CHECK_THAT(shell_cut_warnings(print), Catch::Matchers::ContainsSubstring("modifier taper of object strap"));
+    CHECK_THAT(shell_cut_warnings(print), Catch::Matchers::ContainsSubstring("does not take the negative volumes"));
+}
+
+// A pocket cut by a negative volume into the top of a 6 mm high strap, over x = 28..32, y = 6..14 from z = 3 up, all inside the
+// modifier. Its floor is a top surface in the zone, 3 mm off every face of the strap, and has the modifier's 7 layers under it.
+TEST_CASE("The floor of a pocket cut by a negative volume in the zone of a tapered top shell has the zone's shell", "[Shells][ShellTaper]")
+{
+    Print print;
+    Model model;
+    const PrintObject &object = slice_meshes_with_modifiers(print, model, projection_config("ensure_all"), { make_cube(60., 20., 6.) },
+                                                            { long_top_taper_modifier() }, {}, [](ModelObject &object) {
+                                                                TriangleMesh pocket = make_cube(4., 8., 4.);
+                                                                pocket.translate(28.f, 6.f, 3.f);
+                                                                object.add_volume(std::move(pocket), ModelVolumeType::NEGATIVE_VOLUME, false);
+                                                            });
+    REQUIRE(object.layers().size() == 30);
+    const ShellProbe probe(object);
+    CHECK_FALSE(probe.inside(20, probe.at(30., 10.)));
+    CHECK(probe.top_depth(30.) == 7);
+    CHECK(shell_cut_warnings(print).empty());
+}
+
+// The outer modifier over x = 20..40 tapers 5 layers back to the strap's 3 with a taper ratio of 10, over 4 mm, and the one
+// nested in it 7 layers back to the outer one's 5. The nested one is no cut, so the tapers are those without one, and nothing is
+// reported. A hole on the outer taper, over x = 40.5..41.5, y = 3..17, is gone around: behind it the shell is the strap's, where
+// straight across, 2.8 mm out, it would be 5 - 2.8 / 2 = 3.6, so 4 layers deep.
+TEST_CASE("A modifier with a tapered top shell nested in another one is not cut from the outer one's taper", "[Shells][ShellTaper]")
+{
+    const bool hole = GENERATE(false, true);
+    CAPTURE(hole);
+    ModifierBox outer = long_top_taper_modifier({ { "top_shell_layers", 5 } });
+    outer.x0          = 20.;
+    outer.x1          = 40.;
+    Print print;
+    Model model;
+    const PrintObject &object = slice_meshes_with_modifiers(print, model, projection_config("ensure_all"), { make_cube(60., 20., 4.) },
+                                                            { outer, long_top_taper_modifier() }, {}, [hole](ModelObject &object) {
+                                                                if (hole)
+                                                                    add_box(object, ModelVolumeType::NEGATIVE_VOLUME, 40.5, 41.5, 3., 17.);
+                                                            });
+    REQUIRE(object.layers().size() == 20);
+    const ShellProbe probe(object);
+    CHECK(probe.top_depth(30.) == 7);
+    CHECK(tapered_layers(object, ShellSide::Top, 42.8) == (hole ? std::nullopt : std::optional<size_t>(4)));
+    CHECK(probe.top_depth(50.) == 3);
+    CHECK(shell_cut_warnings(print).empty());
+}
